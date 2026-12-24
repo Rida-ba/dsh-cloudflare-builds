@@ -32,6 +32,7 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { appendFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -297,11 +298,16 @@ async function listAccounts(accessToken, signal) {
  */
 let pendingSignIn = null;
 
-function closePendingSignIn() {
+function signinLog(message) {
+  try { appendFileSync('/tmp/dsh-cloudflare-signin.log', `${new Date().toISOString()} ${message}\n`); } catch { /* diagnostics only */ }
+}
+
+function closePendingSignIn(reason = 'unknown') {
   if (!pendingSignIn) return;
   const pending = pendingSignIn;
   pendingSignIn = null;
   clearTimeout(pending.timer);
+  signinLog(`close reason=${reason} expiresAt=${pending.expiresAt}`);
   try { pending.server.close(); } catch { /* already closed */ }
 }
 
@@ -313,6 +319,8 @@ async function startSignIn(ctx, clientId) {
   const server = createServer((req, res) => {
     void handleOAuthCallback(req, res, ctx, clientId, state, verifier);
   });
+  server.on('error', (error) => signinLog(`server error ${error && error.message ? error.message : error}`));
+  server.on('close', () => signinLog('server close event'));
   try {
     await new Promise((resolve, reject) => {
       server.once('error', reject);
@@ -322,9 +330,10 @@ async function startSignIn(ctx, clientId) {
     try { server.close(); } catch { /* never bound */ }
     throw new Error(`Could not open the sign-in listener on 127.0.0.1:${OAUTH_CALLBACK_PORT} (${error && error.message ? error.message : 'unknown error'}). Please try again.`);
   }
+  signinLog(`listening on 127.0.0.1:${OAUTH_CALLBACK_PORT}`);
   const expiresAt = Date.now() + OAUTH_PENDING_TTL_MS;
   const timer = setTimeout(() => {
-    if (pendingSignIn && pendingSignIn.expiresAt === expiresAt) closePendingSignIn();
+    if (pendingSignIn && pendingSignIn.expiresAt === expiresAt) closePendingSignIn('ttl');
   }, OAUTH_PENDING_TTL_MS);
   timer.unref?.();
   pendingSignIn = { authUrl, expiresAt, server, timer };
@@ -339,6 +348,7 @@ function oauthCallbackPage(ok, message) {
 }
 
 async function handleOAuthCallback(req, res, ctx, clientId, expectedState, verifier) {
+  signinLog(`callback hit path=${(req.url ?? '').split('?')[0]} hasCode=${(req.url ?? '').includes('code=')} hasError=${(req.url ?? '').includes('error=')}`);
   const url = new URL(req.url ?? '/', `http://127.0.0.1:${OAUTH_CALLBACK_PORT}`);
   if (url.pathname !== '/callback') {
     res.writeHead(404, { 'content-type': 'text/plain' });
@@ -356,8 +366,7 @@ async function handleOAuthCallback(req, res, ctx, clientId, expectedState, verif
     return;
   }
   if (state !== expectedState || code === '' || oauthError !== '') {
-    closePendingSignIn();
-    res.writeHead(400, { 'content-type': 'text/html; charset=utf-8' });
+    closePendingSignIn('callback');    res.writeHead(400, { 'content-type': 'text/html; charset=utf-8' });
     res.end(oauthCallbackPage(false, 'The sign-in attempt did not match. Please try again from DSH.'));
     return;
   }
@@ -366,15 +375,13 @@ async function handleOAuthCallback(req, res, ctx, clientId, expectedState, verif
     await storeGrant(ctx, { refreshToken: tokens.refresh_token });
     accessTokenCache = null;
   } catch (error) {
-    closePendingSignIn();
-    res.writeHead(502, { 'content-type': 'text/html; charset=utf-8' });
+    closePendingSignIn('callback');    res.writeHead(502, { 'content-type': 'text/html; charset=utf-8' });
     res.end(oauthCallbackPage(false, `Cloudflare rejected the sign-in: ${error && error.message ? error.message : 'unknown error'}`));
     return;
   }
   res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
   res.end(oauthCallbackPage(true, 'Your Cloudflare account is connected.'));
-  closePendingSignIn();
-}
+  closePendingSignIn('callback');}
 
 /** Sign-in state for the UI: booleans and account ids only, never tokens. */
 async function oauthStatus(ctx, clientId) {
