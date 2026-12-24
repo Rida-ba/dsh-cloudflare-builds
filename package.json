@@ -21,7 +21,6 @@
   "files": [
     "index.js",
     "client.js",
-    "helper.cjs",
     "cordis.patch.yml",
     "README.md",
     "locale/*.json",
