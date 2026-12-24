@@ -29,6 +29,13 @@ client under their own account. The plugin's setup card walks through it:
    `http://127.0.0.1:14567/callback`, scopes
    Pages → Read, Workers CI → Read, Workers → Metadata Read,
    Account Settings → Read.
+   If you open the DSH GUI from a device other than the one running DSH
+   (for example a laptop over Tailscale), also add a second redirect URI:
+   `https://<your-gui-origin>/cloudflare-builds/api/oauth/callback`
+   (the GUI's own origin, e.g.
+   `https://my-mac.tailnet.ts.net/cloudflare-builds/api/oauth/callback`).
+   Sign-ins started from such a remote GUI use that callback automatically;
+   the loopback URI keeps working for browsers on the DSH machine itself.
 3. Copy the **client ID** from the client details page and paste it into
    the setup card's **Save client ID** field (or DSH Settings → this
    plugin's configuration, or `CLOUDFLARE_OAUTH_CLIENT_ID`).

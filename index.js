@@ -12,6 +12,8 @@
  *                                                session belongs to the target workspace
  *   POST   /cloudflare-builds/api/oauth/start  -> begin a browser sign-in (PKCE)
  *   GET    /cloudflare-builds/api/oauth/status -> sign-in state for polling
+ *   GET    /cloudflare-builds/api/oauth/callback -> consent redirect for remote
+ *                                                browsers (GUI origin callback)
  *   POST   /cloudflare-builds/api/oauth/account -> select the account to list
  *   POST   /cloudflare-builds/api/oauth/signout -> revoke and forget the grant
  *
@@ -146,6 +148,11 @@ const OAUTH_REVOKE_URL = 'https://dash.cloudflare.com/oauth2/revoke';
 const OAUTH_SCOPES = ['workers-ci.read', 'page.read', 'workers-scripts.metadata_read', 'account-settings.read', 'offline_access'];
 const OAUTH_CALLBACK_PORT = 14567;
 const OAUTH_CALLBACK_URI = `http://127.0.0.1:${OAUTH_CALLBACK_PORT}/callback`;
+// Remote-device sign-in uses the GUI origin instead: the browser that opens
+// the consent popup may run on another machine (e.g. over Tailscale), where
+// 127.0.0.1 is the client itself and nothing listens there. The GUI-origin
+// callback route (/cloudflare-builds/api/oauth/callback) must then also be
+// registered in the Cloudflare OAuth client's redirect URIs.
 const OAUTH_PENDING_TTL_MS = 15 * 60 * 1000;
 
 function resolveClientId(config) {
@@ -164,11 +171,23 @@ function pkceChallenge(verifier) {
   return base64url(createHash('sha256').update(verifier).digest());
 }
 
-function buildAuthUrl(clientId, state, challenge) {
+/** Accept only a bare http(s) origin (no path, query, or hash) from the GUI. */
+function guiCallbackOrigin(value) {
+  if (typeof value !== 'string' || value === '') return null;
+  try {
+    const u = new URL(value);
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || u.pathname !== '/' || u.search !== '' || u.hash !== '') return null;
+    return u.origin;
+  } catch {
+    return null;
+  }
+}
+
+function buildAuthUrl(clientId, state, challenge, redirectUri) {
   const params = new URLSearchParams({
     response_type: 'code',
     client_id: clientId,
-    redirect_uri: OAUTH_CALLBACK_URI,
+    redirect_uri: redirectUri ?? OAUTH_CALLBACK_URI,
     scope: OAUTH_SCOPES.join(' '),
     state,
     code_challenge: challenge,
@@ -235,11 +254,11 @@ async function oauthPost(url, fields) {
   return json;
 }
 
-async function exchangeCode(clientId, code, verifier) {
+async function exchangeCode(clientId, code, verifier, redirectUri) {
   const json = await oauthPost(OAUTH_TOKEN_URL, {
     grant_type: 'authorization_code',
     code,
-    redirect_uri: OAUTH_CALLBACK_URI,
+    redirect_uri: redirectUri ?? OAUTH_CALLBACK_URI,
     client_id: clientId,
     code_verifier: verifier,
   });
@@ -487,17 +506,19 @@ async function ensureCallbackServer() {
   }
 }
 
-async function startSignIn(ctx, clientId, returnTo = null) {
+async function startSignIn(ctx, clientId, returnTo = null, redirectUri = null) {
   if (pendingSignIn) {
     if (pendingSignIn.completed) closePendingSignIn('replaced');
-    else {
-    if (returnTo !== null) pendingSignIn.returnTo = returnTo;
-    return { authUrl: pendingSignIn.authUrl, expiresAt: pendingSignIn.expiresAt };
+    else if (redirectUri === null || redirectUri === pendingSignIn.redirectUri) {
+      if (returnTo !== null) pendingSignIn.returnTo = returnTo;
+      return { authUrl: pendingSignIn.authUrl, expiresAt: pendingSignIn.expiresAt };
+    } else {
+      closePendingSignIn('replaced');
     }
   }
   const verifier = base64url(randomBytes(32));
   const state = base64url(randomBytes(32));
-  const authUrl = buildAuthUrl(clientId, state, pkceChallenge(verifier));
+  const authUrl = buildAuthUrl(clientId, state, pkceChallenge(verifier), redirectUri);
   // One persistent listener for the whole plugin lifetime; later sign-ins
   // reuse the already-bound port instead of rebinding it.
   callbackCtx = ctx;
@@ -511,7 +532,7 @@ async function startSignIn(ctx, clientId, returnTo = null) {
     }
   }, OAUTH_PENDING_TTL_MS);
   timer.unref?.();
-  pendingSignIn = { authUrl, expiresAt, timer, returnTo, state, verifier };
+  pendingSignIn = { authUrl, expiresAt, timer, returnTo, state, verifier, redirectUri };
   return { authUrl, expiresAt };
 }
 
@@ -615,7 +636,7 @@ async function runCallbackRequest(msg) {
     return html(200, oauthCallbackPage('success', 'Your Cloudflare account is connected.', pendingSignIn.returnTo));
   }
   try {
-    const tokens = await exchangeCode(callbackClientId ?? '', code, verifier);
+    const tokens = await exchangeCode(callbackClientId ?? '', code, verifier, pending.redirectUri);
     signinLog(`exchange ok hasRefresh=${typeof tokens.refresh_token === 'string' && tokens.refresh_token !== ''} hasAccess=${typeof tokens.access_token === 'string'}`);
     await storeGrant(callbackCtx, { refreshToken: tokens.refresh_token });
     signinLog('grant stored');
@@ -997,6 +1018,15 @@ async function handleRequest(req, res, peer, ctx, clientId) {
       writeJson(res, 200, { ok: true, value: { saved: true } });
       return;
     }
+    if (sub === '/oauth/callback' && (method === 'GET' || headOnly)) {
+      // GUI-origin callback: completes the sign-in for browsers running on
+      // remote devices, where the loopback redirect cannot reach this host.
+      const queryIndex = req.url.indexOf('?');
+      const result = await runCallbackRequest({ url: queryIndex === -1 ? '/callback' : `/callback${req.url.slice(queryIndex)}` });
+      res.writeHead(result.status, result.headers);
+      res.end(Buffer.from(result.body, 'base64'));
+      return;
+    }
     if (sub === '/oauth/start') {
       if (method !== 'POST') {
         writeJson(res, 405, { ok: false, error: { code: 'method-error', message: 'method not allowed' } });
@@ -1010,7 +1040,9 @@ async function handleRequest(req, res, peer, ctx, clientId) {
         writeJson(res, 409, { ok: false, error: { code: 'client-not-configured', message: 'No Cloudflare OAuth client ID is configured.' } });
         return;
       }
-      const started = await startSignIn(ctx, clientId, safeReturnTo(parsed && parsed.returnTo));
+      const guiOrigin = guiCallbackOrigin(parsed && parsed.origin);
+      const redirectUri = guiOrigin === null ? null : `${guiOrigin}${API_PREFIX}/oauth/callback`;
+      const started = await startSignIn(ctx, clientId, safeReturnTo(parsed && parsed.returnTo), redirectUri);
       writeJson(res, 200, { ok: true, value: started });
       return;
     }

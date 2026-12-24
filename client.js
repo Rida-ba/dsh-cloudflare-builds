@@ -673,7 +673,7 @@ a.cfb-sec-name:hover { text-decoration: underline; }
         const result = await api('oauth/start', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ returnTo: location.origin }),
+          body: JSON.stringify({ returnTo: location.origin, origin: location.origin }),
         });
         if (!mounted.current) return;
         if (!result.ok || !result.value || typeof result.value.authUrl !== 'string') {
@@ -762,7 +762,7 @@ a.cfb-sec-name:hover { text-decoration: underline; }
       useEffect(() => {
         const onCallbackSignedIn = (event) => {
           if (!event.data || event.data.type !== 'dsh-cloudflare-builds-signed-in') return;
-          if (typeof event.origin !== 'string' || !event.origin.startsWith('http://127.0.0.1:')) return;
+          if (typeof event.origin !== 'string' || (event.origin !== location.origin && !event.origin.startsWith('http://127.0.0.1:'))) return;
           const popup = activePopupRef.current;
           if (popup && !popup.closed) { try { popup.close(); } catch { /* gone */ } }
         };
