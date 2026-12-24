@@ -348,6 +348,13 @@ async function handleOAuthCallback(req, res, ctx, clientId, expectedState, verif
   const state = url.searchParams.get('state') ?? '';
   const code = url.searchParams.get('code') ?? '';
   const oauthError = url.searchParams.get('error') ?? '';
+  if (state === '' && code === '' && oauthError === '') {
+    // Bare probe (browser prefetch, health check): answer without
+    // destroying the pending sign-in.
+    res.writeHead(404, { 'content-type': 'text/plain' });
+    res.end('not found');
+    return;
+  }
   if (state !== expectedState || code === '' || oauthError !== '') {
     closePendingSignIn();
     res.writeHead(400, { 'content-type': 'text/html; charset=utf-8' });
