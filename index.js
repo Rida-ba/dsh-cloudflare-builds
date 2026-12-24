@@ -418,24 +418,24 @@ function finishSignInPending(pending) {
 }
 
 function oauthCallbackPage(ok, message, returnTo = null) {
-  const title = ok ? 'Signed in' : 'Sign-in failed';
-  // The consent tab is opened by the DSH client script, so it can usually
-  // close itself; if the browser refuses, fall back to redirecting home.
-  // Close layers, fastest first: the opener closes the popup on the
-  // postMessage below, then the popup closes itself. No redirect fallback:
-  // navigating the popup to returnTo would leave a duplicate GUI window.
-  const script = ok
-    ? `<script>try { if (window.opener) window.opener.postMessage({ type: 'dsh-cloudflare-builds-signed-in' }, '*'); } catch (e) {}`
-      + `try { window.close(); } catch (e) {}`
-      + `</script>`
-    : '';
-  return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head>`
-    + `<body style="font-family:sans-serif;padding:2rem"><h1>${title}</h1><p>${message}</p>`
-    + (ok
-      ? `<p>The DSH plugin updates by itself — close this window, the deployment list loads on its own.</p>`
-      : `<p>Go back to DSH and press Sign in again to retry.</p>`)
+  if (ok) {
+    // Content-free success page on purpose: the callback redirect must not
+    // show the user anything. The inline script runs during parse, before
+    // first paint — it tells the opener (the DSH tab) to close this window
+    // via postMessage and also tries window.close() itself. The opener's
+    // 1s status poll is the backstop. No visible heading, text or button.
+    return '<!doctype html><html><head><meta charset="utf-8"><title> </title></head>'
+      + '<body style="margin:0"><script>'
+      + "try { if (window.opener) window.opener.postMessage({ type: 'dsh-cloudflare-builds-signed-in' }, '*'); } catch (e) {}"
+      + 'try { window.close(); } catch (e) {}'
+      + '</script><noscript><p>Sign-in succeeded. You can close this window.</p></noscript></body></html>';
+  }
+  // Failure pages stay informative: the user needs to know why and retry.
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Sign-in failed</title></head>`
+    + `<body style="font-family:sans-serif;padding:2rem"><h1>Sign-in failed</h1><p>${message}</p>`
+    + `<p>Go back to DSH and press Sign in again to retry.</p>`
     + `<button onclick="window.close()" style="font:inherit;padding:.5rem 1rem;cursor:pointer">Close window</button>`
-    + `${script}</body></html>`;
+    + `</body></html>`;
 }
 
 async function handleOAuthCallback(req, res) {
