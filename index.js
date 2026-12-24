@@ -324,6 +324,7 @@ function closePendingSignIn(reason = 'unknown') {
   const pending = pendingSignIn;
   pendingSignIn = null;
   clearTimeout(pending.timer);
+  clearTimeout(pending.graceTimer);
   signinLog(`close reason=${reason} expiresAt=${pending.expiresAt}`);
   try { pending.server.close(); } catch { /* already closed */ }
 }
@@ -341,8 +342,11 @@ function safeReturnTo(value) {
 
 async function startSignIn(ctx, clientId, returnTo = null) {
   if (pendingSignIn) {
+    if (pendingSignIn.completed) closePendingSignIn('replaced');
+    else {
     if (returnTo !== null) pendingSignIn.returnTo = returnTo;
     return { authUrl: pendingSignIn.authUrl, expiresAt: pendingSignIn.expiresAt };
+    }
   }
   const verifier = base64url(randomBytes(32));
   const state = base64url(randomBytes(32));
@@ -369,6 +373,20 @@ async function startSignIn(ctx, clientId, returnTo = null) {
   timer.unref?.();
   pendingSignIn = { authUrl, expiresAt, server, timer, returnTo };
   return { authUrl, expiresAt };
+}
+
+/**
+ * Keep the callback listener alive for a short grace window after a success
+ * so duplicate consent tabs, Back/Forward revisits, or manual reloads of the
+ * callback URL get the success page again instead of a dead-port error.
+ */
+function finishSignInPending(pending) {
+  pending.completed = true;
+  const grace = setTimeout(() => {
+    if (pendingSignIn === pending) closePendingSignIn('grace');
+  }, 60_000);
+  grace.unref?.();
+  pending.graceTimer = grace;
 }
 
 function oauthCallbackPage(ok, message, returnTo = null) {
@@ -410,6 +428,14 @@ async function handleOAuthCallback(req, res, ctx, clientId, expectedState, verif
     res.end(oauthCallbackPage(false, 'The sign-in attempt did not match. Please try again from DSH.'));
     return;
   }
+  if (pendingSignIn && pendingSignIn.completed === true) {
+    // Grace window: this sign-in already succeeded; answer repeat visits
+    // (duplicate tabs, Back/refresh) with the success page, no re-exchange.
+    signinLog('repeat callback served from grace window');
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(oauthCallbackPage(true, 'Your Cloudflare account is connected.', pendingSignIn.returnTo));
+    return;
+  }
   try {
     const tokens = await exchangeCode(clientId, code, verifier);
     signinLog(`exchange ok hasRefresh=${typeof tokens.refresh_token === 'string' && tokens.refresh_token !== ''} hasAccess=${typeof tokens.access_token === 'string'}`);
@@ -425,7 +451,8 @@ async function handleOAuthCallback(req, res, ctx, clientId, expectedState, verif
   }
   res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
   res.end(oauthCallbackPage(true, 'Your Cloudflare account is connected.', pendingSignIn ? pendingSignIn.returnTo : null));
-  closePendingSignIn('callback');}
+  if (pendingSignIn) finishSignInPending(pendingSignIn);
+}
 
 /** Sign-in state for the UI: booleans and account ids only, never tokens. */
 async function oauthStatus(ctx, clientId) {
