@@ -421,9 +421,12 @@ function oauthCallbackPage(ok, message, returnTo = null) {
   const title = ok ? 'Signed in' : 'Sign-in failed';
   // The consent tab is opened by the DSH client script, so it can usually
   // close itself; if the browser refuses, fall back to redirecting home.
+  // Close layers, fastest first: the opener closes the popup on the
+  // postMessage below, then the popup closes itself. No redirect fallback:
+  // navigating the popup to returnTo would leave a duplicate GUI window.
   const script = ok
-    ? `<script>try { window.close(); } catch (e) {}`
-      + (returnTo ? ` setTimeout(function () { location.replace(${JSON.stringify(returnTo).replace(/</g, '\\u003c')}); }, 800);` : '')
+    ? `<script>try { if (window.opener) window.opener.postMessage({ type: 'dsh-cloudflare-builds-signed-in' }, '*'); } catch (e) {}`
+      + `try { window.close(); } catch (e) {}`
       + `</script>`
     : '';
   return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head>`

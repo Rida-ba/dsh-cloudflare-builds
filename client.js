@@ -628,6 +628,12 @@ a.cfb-sec-name:hover { text-decoration: underline; }
 
       const [signInState, setSignInState] = useState('idle'); // idle | waiting | error
       const pollTimer = useRef(null);
+      // Handle of the sign-in popup. The OAuth callback page posts
+      // 'dsh-cloudflare-builds-signed-in' to its opener once the grant is
+      // stored, letting us close the window immediately instead of waiting
+      // for the next status poll or relying on the popup's own window.close()
+      // (which some browsers refuse after cross-origin navigations).
+      const activePopupRef = useRef(null);
 
       const startSignIn = useCallback(async () => {
         setSignInState('waiting');
@@ -645,6 +651,7 @@ a.cfb-sec-name:hover { text-decoration: underline; }
           } catch { /* browser refused */ }
         };
         sizePopup(popup);
+        activePopupRef.current = popup;
         const result = await api('oauth/start', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -653,6 +660,7 @@ a.cfb-sec-name:hover { text-decoration: underline; }
         if (!mounted.current) return;
         if (!result.ok || !result.value || typeof result.value.authUrl !== 'string') {
           setSignInState('error');
+          activePopupRef.current = null;
           if (popup && !popup.closed) { try { popup.close(); } catch { /* gone */ } }
           return;
         }
@@ -664,6 +672,7 @@ a.cfb-sec-name:hover { text-decoration: underline; }
         }
         const deadline = Date.now() + 15 * 60 * 1000;
         const closePopup = () => {
+          activePopupRef.current = null;
           if (popup && !popup.closed) { try { popup.close(); } catch { /* gone */ } }
         };
         const poll = async () => {
@@ -730,6 +739,17 @@ a.cfb-sec-name:hover { text-decoration: underline; }
 
       useEffect(() => () => {
         if (pollTimer.current) clearTimeout(pollTimer.current);
+      }, []);
+
+      useEffect(() => {
+        const onCallbackSignedIn = (event) => {
+          if (!event.data || event.data.type !== 'dsh-cloudflare-builds-signed-in') return;
+          if (typeof event.origin !== 'string' || !event.origin.startsWith('http://127.0.0.1:')) return;
+          const popup = activePopupRef.current;
+          if (popup && !popup.closed) { try { popup.close(); } catch { /* gone */ } }
+        };
+        window.addEventListener('message', onCallbackSignedIn);
+        return () => window.removeEventListener('message', onCallbackSignedIn);
       }, []);
 
       useEffect(() => {
