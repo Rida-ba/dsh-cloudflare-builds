@@ -314,6 +314,20 @@ async function listAccounts(accessToken, signal) {
  * server serves only the callback; the verifier never leaves this process.
  */
 let pendingSignIn = null;
+let callbackServer = null;
+let callbackCtx = null;
+let callbackClientId = null;
+
+/** Close the callback listener itself (plugin dispose only). The listener is
+ *  otherwise persistent for the plugin's lifetime so a stale or orphaned
+ *  authorize redirect can never hit a dead port and render a browser error
+ *  page: every redirect lands on a live port with a friendly page. */
+function closeCallbackServer() {
+  if (!callbackServer) return;
+  const server = callbackServer;
+  callbackServer = null;
+  try { server.close(); } catch { /* already closed */ }
+}
 
 function signinLog(message) {
   try { appendFileSync('/tmp/dsh-cloudflare-signin.log', `${new Date().toISOString()} ${message}\n`); } catch { /* diagnostics only */ }
@@ -326,7 +340,6 @@ function closePendingSignIn(reason = 'unknown') {
   clearTimeout(pending.timer);
   clearTimeout(pending.graceTimer);
   signinLog(`close reason=${reason} expiresAt=${pending.expiresAt}`);
-  try { pending.server.close(); } catch { /* already closed */ }
 }
 
 /** Keep only sane http(s) origins for the post-authorize redirect. */
@@ -351,27 +364,37 @@ async function startSignIn(ctx, clientId, returnTo = null) {
   const verifier = base64url(randomBytes(32));
   const state = base64url(randomBytes(32));
   const authUrl = buildAuthUrl(clientId, state, pkceChallenge(verifier));
-  const server = createServer((req, res) => {
-    void handleOAuthCallback(req, res, ctx, clientId, state, verifier);
-  });
-  server.on('error', (error) => signinLog(`server error ${error && error.message ? error.message : error}`));
-  server.on('close', () => signinLog('server close event'));
-  try {
-    await new Promise((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(OAUTH_CALLBACK_PORT, '127.0.0.1', resolve);
+  // One persistent listener for the whole plugin lifetime; later sign-ins
+  // reuse the already-bound port instead of rebinding it.
+  callbackCtx = ctx;
+  callbackClientId = clientId;
+  if (!callbackServer) {
+    const server = createServer((req, res) => {
+      void handleOAuthCallback(req, res);
     });
-  } catch (error) {
-    try { server.close(); } catch { /* never bound */ }
-    throw new Error(`Could not open the sign-in listener on 127.0.0.1:${OAUTH_CALLBACK_PORT} (${error && error.message ? error.message : 'unknown error'}). Please try again.`);
+    server.on('error', (error) => signinLog(`server error ${error && error.message ? error.message : error}`));
+    server.on('close', () => signinLog('server close event'));
+    try {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(OAUTH_CALLBACK_PORT, '127.0.0.1', resolve);
+      });
+    } catch (error) {
+      try { server.close(); } catch { /* never bound */ }
+      throw new Error(`Could not open the sign-in listener on 127.0.0.1:${OAUTH_CALLBACK_PORT} (${error && error.message ? error.message : 'unknown error'}). Please try again.`);
+    }
+    callbackServer = server;
+    signinLog(`listening on 127.0.0.1:${OAUTH_CALLBACK_PORT}`);
   }
-  signinLog(`listening on 127.0.0.1:${OAUTH_CALLBACK_PORT}`);
   const expiresAt = Date.now() + OAUTH_PENDING_TTL_MS;
   const timer = setTimeout(() => {
-    if (pendingSignIn && pendingSignIn.expiresAt === expiresAt) closePendingSignIn('ttl');
+    if (pendingSignIn && pendingSignIn.expiresAt === expiresAt) {
+      pendingSignIn = null;
+      signinLog('pending expired (ttl)');
+    }
   }, OAUTH_PENDING_TTL_MS);
   timer.unref?.();
-  pendingSignIn = { authUrl, expiresAt, server, timer, returnTo };
+  pendingSignIn = { authUrl, expiresAt, timer, returnTo, state, verifier };
   return { authUrl, expiresAt };
 }
 
@@ -383,7 +406,12 @@ async function startSignIn(ctx, clientId, returnTo = null) {
 function finishSignInPending(pending) {
   pending.completed = true;
   const grace = setTimeout(() => {
-    if (pendingSignIn === pending) closePendingSignIn('grace');
+    // Expire the pending flow but keep the listener open: late redirects
+    // still get a friendly page instead of a dead-port error.
+    if (pendingSignIn === pending) {
+      pendingSignIn = null;
+      signinLog('pending expired (grace)');
+    }
   }, 60_000);
   grace.unref?.();
   pending.graceTimer = grace;
@@ -407,7 +435,7 @@ function oauthCallbackPage(ok, message, returnTo = null) {
     + `${script}</body></html>`;
 }
 
-async function handleOAuthCallback(req, res, ctx, clientId, expectedState, verifier) {
+async function handleOAuthCallback(req, res) {
   signinLog(`callback hit path=${(req.url ?? '').split('?')[0]} hasCode=${(req.url ?? '').includes('code=')} hasError=${(req.url ?? '').includes('error=')}`);
   const url = new URL(req.url ?? '/', `http://127.0.0.1:${OAUTH_CALLBACK_PORT}`);
   if (url.pathname !== '/callback') {
@@ -425,9 +453,19 @@ async function handleOAuthCallback(req, res, ctx, clientId, expectedState, verif
     res.end('not found');
     return;
   }
+  const pending = pendingSignIn;
+  if (!pending) {
+    // No sign-in in flight (expired, replaced, or plugin restarted): a stale
+    // or orphaned authorize redirect still gets a friendly page here.
+    signinLog('callback without pending sign-in');
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(oauthCallbackPage(false, 'This sign-in link is no longer active. Close this window, then press Sign in again in DSH.'));
+    return;
+  }
+  const expectedState = pending.state;
+  const verifier = pending.verifier;
   if (state !== expectedState || code === '' || oauthError !== '') {
     signinLog(`callback rejected stateMatch=${state === expectedState} hasCode=${code !== ''} oauthError=${oauthError}`);
-    closePendingSignIn('callback');
     res.writeHead(400, { 'content-type': 'text/html; charset=utf-8' });
     res.end(oauthCallbackPage(false, 'The sign-in attempt did not match. Please try again from DSH.'));
     return;
@@ -441,9 +479,9 @@ async function handleOAuthCallback(req, res, ctx, clientId, expectedState, verif
     return;
   }
   try {
-    const tokens = await exchangeCode(clientId, code, verifier);
+    const tokens = await exchangeCode(callbackClientId ?? '', code, verifier);
     signinLog(`exchange ok hasRefresh=${typeof tokens.refresh_token === 'string' && tokens.refresh_token !== ''} hasAccess=${typeof tokens.access_token === 'string'}`);
-    await storeGrant(ctx, { refreshToken: tokens.refresh_token });
+    await storeGrant(callbackCtx, { refreshToken: tokens.refresh_token });
     signinLog('grant stored');
     accessTokenCache = null;
   } catch (error) {
@@ -953,6 +991,7 @@ export function apply(ctx, config) {
     return () => {
       try { unregister?.(); } catch { /* already unregistered */ }
       closePendingSignIn();
+      closeCallbackServer();
     };
   }, 'cloudflare-builds: api route');
 }
