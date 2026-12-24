@@ -45,7 +45,7 @@ window.__ModuleLoader__.load({
         notConfiguredBody: 'Sign in with your Cloudflare account in the browser — no API key or token is ever entered here. The host exchanges the sign-in for a refresh token it keeps on this machine; the browser never sees it.',
         setupStep1: 'Create a public OAuth client in the Cloudflare dashboard (Manage Account → OAuth clients): grant type Authorization Code, token authentication method “none”, PKCE enabled.',
         setupStep2: 'Register redirect URI http://127.0.0.1:14567/callback and scopes workers_builds:read, pages:read, account:read (offline_access is added automatically).',
-        setupStep3: 'Give the plugin the client ID (a public identifier, not a secret) via the profile cordis.patch.yml config or CLOUDFLARE_OAUTH_CLIENT_ID, then restart DSH and sign in.',
+        setupStep3: 'Copy the client ID from the client details page and paste it below, then click Save client ID. The plugin restarts with it automatically — then sign in.',
         clientIdMissing: 'No OAuth client ID is configured yet.',
         openDashboard: 'Open OAuth clients in the Cloudflare dashboard',
         copy: 'Copy',
@@ -98,7 +98,7 @@ window.__ModuleLoader__.load({
         notConfiguredBody: '在浏览器中登录你的 Cloudflare 账户——此处从不输入 API 密钥或令牌。主机用登录换取一个保存在本机的刷新令牌，浏览器永远看不到它。',
         setupStep1: '在 Cloudflare 控制台创建公开 OAuth 客户端（管理账户 → OAuth 客户端）：授权类型为 Authorization Code，令牌认证方式为 “none”，启用 PKCE。',
         setupStep2: '注册回调地址 http://127.0.0.1:14567/callback，作用域为 workers_builds:read、pages:read、account:read（offline_access 会自动加入）。',
-        setupStep3: '通过 profile cordis.patch.yml 配置或 CLOUDFLARE_OAUTH_CLIENT_ID 告诉插件客户端 ID（公开标识，不是密钥），然后重启 DSH 并登录。',
+        setupStep3: '从客户端详情页复制客户端 ID 并粘贴到下方，点击“保存客户端 ID”。插件会自动用它重启——然后登录。',
         clientIdMissing: '尚未配置 OAuth 客户端 ID。',
         openDashboard: '在 Cloudflare 控制台打开 OAuth 客户端',
         copy: '复制',
@@ -174,6 +174,8 @@ window.__ModuleLoader__.load({
 .cfb-steps { margin: 0 0 4px 20px; padding: 0; color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 20px; }
 .cfb-steps li { margin: 6px 0; }
 .cfb-code { margin: 6px 0 2px; padding: 8px 10px; border-radius: 8px; background: var(--dsw-alias-bg-layer-2); font-size: 12px; line-height: 18px; white-space: pre-wrap; word-break: break-all; }
+.cfb-copyRow { display: flex; align-items: center; gap: 10px; margin: 8px 0; flex-wrap: wrap; }
+.cfb-copyRow code { padding: 6px 10px; border-radius: 8px; background: var(--dsw-alias-bg-layer-2); font-size: 12px; line-height: 18px; }
 .cfb-note { margin: 0 0 12px; color: var(--dsw-alias-label-secondary); font-size: 12.5px; }
 .cfb-field { margin-bottom: 12px; }
 .cfb-label { display: block; margin-bottom: 4px; font-size: 12.5px; font-weight: 500; color: var(--dsw-alias-label-secondary); }
@@ -663,6 +665,12 @@ a.cfb-sec-name:hover { text-decoration: underline; }
 
       const [clientIdInput, setClientIdInput] = useState('');
       const [clientIdSaved, setClientIdSaved] = useState(false);
+      const [copiedKey, setCopiedKey] = useState(null);
+      const copyValue = useCallback(async (key, value) => {
+        try { await navigator.clipboard?.writeText(value); } catch { return; }
+        setCopiedKey(key);
+        setTimeout(() => setCopiedKey((current) => (current === key ? null : current)), 1500);
+      }, []);
       const saveClientId = useCallback(async () => {
         const value = clientIdInput.trim();
         if (value === '') return;
@@ -765,13 +773,15 @@ a.cfb-sec-name:hover { text-decoration: underline; }
                   h('a', { href: 'https://dash.cloudflare.com/?to=/:account/oauth-clients', target: '_blank', rel: 'noopener noreferrer' }, t('openDashboard')),
                 ),
                 h('li', null, t('setupStep2'),
-                  h('p', null, t('redirectUri') + ': ',
+                  h('div', { className: 'cfb-copyRow' },
+                    h('span', null, t('redirectUri') + ':'),
                     h('code', null, 'http://127.0.0.1:14567/callback'),
-                    h('button', { type: 'button', className: 'cfb-button', onClick: () => void navigator.clipboard?.writeText('http://127.0.0.1:14567/callback') }, t('copy')),
+                    h('button', { type: 'button', className: 'cfb-button', onClick: () => void copyValue('uri', 'http://127.0.0.1:14567/callback') }, copiedKey === 'uri' ? t('copied') : t('copy')),
                   ),
-                  h('p', null, t('scopesLabel') + ': ',
+                  h('div', { className: 'cfb-copyRow' },
+                    h('span', null, t('scopesLabel') + ':'),
                     h('code', null, 'workers_builds:read, pages:read, account:read'),
-                    h('button', { type: 'button', className: 'cfb-button', onClick: () => void navigator.clipboard?.writeText('workers_builds:read, pages:read, account:read') }, t('copy')),
+                    h('button', { type: 'button', className: 'cfb-button', onClick: () => void copyValue('scopes', 'workers_builds:read, pages:read, account:read') }, copiedKey === 'scopes' ? t('copied') : t('copy')),
                   ),
                 ),
                 h('li', null, t('setupStep3')),

@@ -26,7 +26,8 @@ client under their own account. The plugin's setup card walks through it:
    authentication method `none`, PKCE enabled, redirect URI
    `http://127.0.0.1:14567/callback`, scopes
    `workers_builds:read`, `pages:read`, `account:read`.
-3. Paste the **client ID** into the setup card (or DSH Settings → this
+3. Copy the **client ID** from the client details page and paste it into
+   the setup card's **Save client ID** field (or DSH Settings → this
    plugin's configuration, or `CLOUDFLARE_OAUTH_CLIENT_ID`).
 4. Click **Sign in with Cloudflare** and consent in the browser.
 
