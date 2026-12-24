@@ -353,6 +353,59 @@ function safeReturnTo(value) {
   }
 }
 
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (ch) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[ch]));
+}
+
+/** Dark-theme chrome shared by every page this plugin serves in the consent
+ *  popup, so a stale, mismatched or failed redirect never looks like a bare
+ *  browser error page. Self-contained: inline CSS only, no external assets. */
+function holdingPageHtml({ spinner = false, title, body, closable = true }) {
+  return '<!doctype html><html><head><meta charset="utf-8"><title>Cloudflare sign-in</title>'
+    + '<style>html,body{margin:0;height:100%;background:#0f1115;color:#e8eaee;'
+    + 'font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}'
+    + 'body{display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box}'
+    + '.card{max-width:420px;width:100%;background:#171a21;border:1px solid #262b36;'
+    + 'border-radius:14px;padding:28px;text-align:center}'
+    + '.ring{width:34px;height:34px;margin:0 auto 16px;border-radius:50%;'
+    + 'border:3px solid #2a2f3a;border-top-color:#f6821f;animation:spin .9s linear infinite}'
+    + '@keyframes spin{to{transform:rotate(360deg)}}'
+    + 'h1{font-size:17px;margin:0 0 8px;font-weight:600}'
+    + 'p{margin:0 0 18px;color:#a6adbb}'
+    + 'button{font:inherit;padding:8px 18px;border-radius:8px;border:1px solid #333a47;'
+    + 'background:#1d222c;color:#e8eaee;cursor:pointer}button:hover{background:#242a36}'
+    + '</style></head><body><div class="card">'
+    + (spinner ? '<div class="ring"></div>' : '')
+    + `<h1>${title}</h1><p>${body}</p>`
+    + (closable ? '<button onclick="window.close()">Close window</button>' : '')
+    + '</div></body></html>';
+}
+
+/** Bind the loopback listener. Called at plugin load (so the port answers
+ *  from the first millisecond the plugin is enabled) and awaited again by
+ *  startSignIn as a retry path if the startup bind failed. */
+async function ensureCallbackServer() {
+  if (callbackServer) return;
+  const server = createServer((req, res) => {
+    void handleOAuthCallback(req, res);
+  });
+  server.on('error', (error) => signinLog(`server error ${error && error.message ? error.message : error}`));
+  server.on('close', () => signinLog('server close event'));
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(OAUTH_CALLBACK_PORT, '127.0.0.1', resolve);
+    });
+  } catch (error) {
+    try { server.close(); } catch { /* never bound */ }
+    throw new Error(`Could not open the sign-in listener on 127.0.0.1:${OAUTH_CALLBACK_PORT} (${error && error.message ? error.message : 'unknown error'}). Please try again.`);
+  }
+  callbackServer = server;
+  signinLog(`listening on 127.0.0.1:${OAUTH_CALLBACK_PORT}`);
+}
+
 async function startSignIn(ctx, clientId, returnTo = null) {
   if (pendingSignIn) {
     if (pendingSignIn.completed) closePendingSignIn('replaced');
@@ -368,24 +421,7 @@ async function startSignIn(ctx, clientId, returnTo = null) {
   // reuse the already-bound port instead of rebinding it.
   callbackCtx = ctx;
   callbackClientId = clientId;
-  if (!callbackServer) {
-    const server = createServer((req, res) => {
-      void handleOAuthCallback(req, res);
-    });
-    server.on('error', (error) => signinLog(`server error ${error && error.message ? error.message : error}`));
-    server.on('close', () => signinLog('server close event'));
-    try {
-      await new Promise((resolve, reject) => {
-        server.once('error', reject);
-        server.listen(OAUTH_CALLBACK_PORT, '127.0.0.1', resolve);
-      });
-    } catch (error) {
-      try { server.close(); } catch { /* never bound */ }
-      throw new Error(`Could not open the sign-in listener on 127.0.0.1:${OAUTH_CALLBACK_PORT} (${error && error.message ? error.message : 'unknown error'}). Please try again.`);
-    }
-    callbackServer = server;
-    signinLog(`listening on 127.0.0.1:${OAUTH_CALLBACK_PORT}`);
-  }
+  await ensureCallbackServer();
   const expiresAt = Date.now() + OAUTH_PENDING_TTL_MS;
   const timer = setTimeout(() => {
     if (pendingSignIn && pendingSignIn.expiresAt === expiresAt) {
@@ -417,8 +453,8 @@ function finishSignInPending(pending) {
   pending.graceTimer = grace;
 }
 
-function oauthCallbackPage(ok, message, returnTo = null) {
-  if (ok) {
+function oauthCallbackPage(kind, message, returnTo = null) {
+  if (kind === 'success') {
     // Content-free success page on purpose: the callback redirect must not
     // show the user anything. The inline script runs during parse, before
     // first paint — it tells the opener (the DSH tab) to close this window
@@ -430,12 +466,26 @@ function oauthCallbackPage(ok, message, returnTo = null) {
       + 'try { window.close(); } catch (e) {}'
       + '</script><noscript><p>Sign-in succeeded. You can close this window.</p></noscript></body></html>';
   }
-  // Failure pages stay informative: the user needs to know why and retry.
-  return `<!doctype html><html><head><meta charset="utf-8"><title>Sign-in failed</title></head>`
-    + `<body style="font-family:sans-serif;padding:2rem"><h1>Sign-in failed</h1><p>${message}</p>`
-    + `<p>Go back to DSH and press Sign in again to retry.</p>`
-    + `<button onclick="window.close()" style="font:inherit;padding:.5rem 1rem;cursor:pointer">Close window</button>`
-    + `</body></html>`;
+  if (kind === 'stale') {
+    return holdingPageHtml({
+      title: 'Sign-in link expired',
+      body: 'This sign-in window is no longer active. Close it, then go back to DSH and press <strong>Sign in</strong> to start a new one.',
+    });
+  }
+  if (kind === 'mismatch') {
+    // A redirect arrived while a flow is in flight but its state does not
+    // match (stale consent tab, duplicate authorize): show the calm waiting
+    // page instead of an error.
+    return holdingPageHtml({
+      spinner: true,
+      title: 'Waiting for sign-in…',
+      body: 'The sign-in in progress is finishing in another DSH window. You can close this one, or return to DSH and try again.',
+    });
+  }
+  return holdingPageHtml({
+    title: 'Sign-in failed',
+    body: `${escapeHtml(message)} Go back to DSH and press <strong>Sign in</strong> to retry.`,
+  });
 }
 
 async function handleOAuthCallback(req, res) {
@@ -462,7 +512,7 @@ async function handleOAuthCallback(req, res) {
     // or orphaned authorize redirect still gets a friendly page here.
     signinLog('callback without pending sign-in');
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-    res.end(oauthCallbackPage(false, 'This sign-in link is no longer active. Close this window, then press Sign in again in DSH.'));
+    res.end(oauthCallbackPage('stale'));
     return;
   }
   const expectedState = pending.state;
@@ -470,7 +520,7 @@ async function handleOAuthCallback(req, res) {
   if (state !== expectedState || code === '' || oauthError !== '') {
     signinLog(`callback rejected stateMatch=${state === expectedState} hasCode=${code !== ''} oauthError=${oauthError}`);
     res.writeHead(400, { 'content-type': 'text/html; charset=utf-8' });
-    res.end(oauthCallbackPage(false, 'The sign-in attempt did not match. Please try again from DSH.'));
+    res.end(oauthCallbackPage('mismatch'));
     return;
   }
   if (pendingSignIn && pendingSignIn.completed === true) {
@@ -478,7 +528,7 @@ async function handleOAuthCallback(req, res) {
     // (duplicate tabs, Back/refresh) with the success page, no re-exchange.
     signinLog('repeat callback served from grace window');
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-    res.end(oauthCallbackPage(true, 'Your Cloudflare account is connected.', pendingSignIn.returnTo));
+    res.end(oauthCallbackPage('success', 'Your Cloudflare account is connected.', pendingSignIn.returnTo));
     return;
   }
   try {
@@ -491,11 +541,11 @@ async function handleOAuthCallback(req, res) {
     signinLog(`exchange failed ${error && error.message ? error.message : error}`);
     closePendingSignIn('callback');
     res.writeHead(502, { 'content-type': 'text/html; charset=utf-8' });
-    res.end(oauthCallbackPage(false, `Cloudflare rejected the sign-in: ${error && error.message ? error.message : 'unknown error'}`));
+    res.end(oauthCallbackPage('failed', `Cloudflare rejected the sign-in: ${error && error.message ? error.message : 'unknown error'}`));
     return;
   }
   res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-  res.end(oauthCallbackPage(true, 'Your Cloudflare account is connected.', pendingSignIn ? pendingSignIn.returnTo : null));
+  res.end(oauthCallbackPage('success', 'Your Cloudflare account is connected.', pendingSignIn ? pendingSignIn.returnTo : null));
   if (pendingSignIn) finishSignInPending(pendingSignIn);
 }
 
@@ -978,6 +1028,13 @@ async function handleRequest(req, res, peer, ctx, clientId) {
 export function apply(ctx, config) {
   const clientId = resolveClientId(config);
   ctx.effect(() => {
+    // Bind the callback listener at load, not at first sign-in: the port
+    // answers from the moment the plugin is enabled, so an authorize click
+    // on a stale tab can never hit a dead port and render a browser error
+    // page — it always lands on a styled holding page instead.
+    void ensureCallbackServer().catch((error) => {
+      signinLog(`startup bind failed ${error && error.message ? error.message : error}`);
+    });
     const unregister = ctx.webServer.register({
       kind: 'prefix',
       path: API_PREFIX,

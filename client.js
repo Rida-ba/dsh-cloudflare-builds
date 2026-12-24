@@ -634,6 +634,19 @@ a.cfb-sec-name:hover { text-decoration: underline; }
       // for the next status poll or relying on the popup's own window.close()
       // (which some browsers refuse after cross-origin navigations).
       const activePopupRef = useRef(null);
+      // Stylish waiting page painted into the popup the moment it opens
+      // (about:blank still belongs to this origin), so the consent window
+      // never shows a bare white flash while the auth URL is fetched.
+      const POPUP_HOLDING_HTML = '<!doctype html><html><head><meta charset="utf-8"><title>Cloudflare sign-in</title>'
+        + '<style>html,body{margin:0;height:100%;background:#0f1115;color:#e8eaee;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}'
+        + 'body{display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box}'
+        + '.card{max-width:420px;width:100%;background:#171a21;border:1px solid #262b36;border-radius:14px;padding:28px;text-align:center}'
+        + '.ring{width:34px;height:34px;margin:0 auto 16px;border-radius:50%;border:3px solid #2a2f3a;border-top-color:#f6821f;animation:spin .9s linear infinite}'
+        + '@keyframes spin{to{transform:rotate(360deg)}}'
+        + 'h1{font-size:17px;margin:0 0 8px;font-weight:600}p{margin:0;color:#a6adbb}'
+        + '</style></head><body><div class="card"><div class="ring"></div>'
+        + '<h1>Waiting for sign-in…</h1><p>Opening the Cloudflare authorization page. Complete the consent there; this window closes itself when you are done.</p>'
+        + '</div></body></html>';
 
       const startSignIn = useCallback(async () => {
         setSignInState('waiting');
@@ -652,6 +665,11 @@ a.cfb-sec-name:hover { text-decoration: underline; }
         };
         sizePopup(popup);
         activePopupRef.current = popup;
+        try {
+          popup.document.open();
+          popup.document.write(POPUP_HOLDING_HTML);
+          popup.document.close();
+        } catch { /* navigation already underway */ }
         const result = await api('oauth/start', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
