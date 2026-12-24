@@ -190,7 +190,23 @@ async function readGrant(ctx) {
 }
 
 async function storeGrant(ctx, payload) {
-  await ctx.credentials.modifyRecord(RECORD_KEY, () => ({ kind: 'grant', payload }));
+  try {
+    await ctx.credentials.modifyRecord(RECORD_KEY, () => ({ kind: 'grant', payload }));
+  } catch (error) {
+    // Diagnostics: log the payload's key/type shape (never the values) so a
+    // store rejection can be traced without exposing the grant in any log.
+    const shape = payload && typeof payload === 'object'
+      ? Object.keys(payload).map((key) => {
+          const value = payload[key];
+          const tag = value === null ? 'null' : Object.prototype.toString.call(value);
+          return `${key}:${typeof value}:${tag}`;
+        }).join(',')
+      : `${typeof payload}:${payload === undefined ? 'undefined' : 'not-object'}`;
+    const detail = `cloudflare-builds: storeGrant failed keys=[${shape}] error=${error && error.message ? error.message : String(error)}`;
+    console.error(detail);
+    ctx.logger?.warn?.(detail);
+    throw error;
+  }
 }
 
 /** One form-encoded POST to Cloudflare's token/revoke endpoints. */
@@ -272,7 +288,8 @@ async function getAccessToken(ctx, clientId) {
     throw error;
   }
   if (typeof json.refresh_token === 'string' && json.refresh_token !== '' && json.refresh_token !== grant.refreshToken) {
-    await storeGrant(ctx, { ...grant, refreshToken: json.refreshToken });
+    console.error('cloudflare-builds: rotating stored refresh token');
+    await storeGrant(ctx, { ...grant, refreshToken: json.refresh_token });
   }
   const expiresIn = typeof json.expires_in === 'number' && json.expires_in > 0 ? json.expires_in : 3600;
   accessTokenCache = { clientId, token: json.access_token, expiresAt: Date.now() + expiresIn * 1000 };
@@ -311,8 +328,22 @@ function closePendingSignIn(reason = 'unknown') {
   try { pending.server.close(); } catch { /* already closed */ }
 }
 
-async function startSignIn(ctx, clientId) {
-  if (pendingSignIn) return { authUrl: pendingSignIn.authUrl, expiresAt: pendingSignIn.expiresAt };
+/** Keep only sane http(s) origins for the post-authorize redirect. */
+function safeReturnTo(value) {
+  if (typeof value !== 'string' || value === '') return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+async function startSignIn(ctx, clientId, returnTo = null) {
+  if (pendingSignIn) {
+    if (returnTo !== null) pendingSignIn.returnTo = returnTo;
+    return { authUrl: pendingSignIn.authUrl, expiresAt: pendingSignIn.expiresAt };
+  }
   const verifier = base64url(randomBytes(32));
   const state = base64url(randomBytes(32));
   const authUrl = buildAuthUrl(clientId, state, pkceChallenge(verifier));
@@ -336,15 +367,22 @@ async function startSignIn(ctx, clientId) {
     if (pendingSignIn && pendingSignIn.expiresAt === expiresAt) closePendingSignIn('ttl');
   }, OAUTH_PENDING_TTL_MS);
   timer.unref?.();
-  pendingSignIn = { authUrl, expiresAt, server, timer };
+  pendingSignIn = { authUrl, expiresAt, server, timer, returnTo };
   return { authUrl, expiresAt };
 }
 
-function oauthCallbackPage(ok, message) {
+function oauthCallbackPage(ok, message, returnTo = null) {
   const title = ok ? 'Signed in' : 'Sign-in failed';
+  // The consent tab is opened by the DSH client script, so it can usually
+  // close itself; if the browser refuses, fall back to redirecting home.
+  const script = ok
+    ? `<script>try { window.close(); } catch (e) {}`
+      + (returnTo ? ` setTimeout(function () { location.replace(${JSON.stringify(returnTo).replace(/</g, '\\u003c')}); }, 800);` : '')
+      + `</script>`
+    : '';
   return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head>`
     + `<body style="font-family:sans-serif;padding:2rem"><h1>${title}</h1><p>${message}</p>`
-    + `<p>You can close this tab and return to DSH.</p></body></html>`;
+    + `<p>You can close this tab and return to DSH.</p>${script}</body></html>`;
 }
 
 async function handleOAuthCallback(req, res, ctx, clientId, expectedState, verifier) {
@@ -386,7 +424,7 @@ async function handleOAuthCallback(req, res, ctx, clientId, expectedState, verif
     return;
   }
   res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-  res.end(oauthCallbackPage(true, 'Your Cloudflare account is connected.'));
+  res.end(oauthCallbackPage(true, 'Your Cloudflare account is connected.', pendingSignIn ? pendingSignIn.returnTo : null));
   closePendingSignIn('callback');}
 
 /** Sign-in state for the UI: booleans and account ids only, never tokens. */
@@ -754,11 +792,15 @@ async function handleRequest(req, res, peer, ctx, clientId) {
         writeJson(res, 405, { ok: false, error: { code: 'method-error', message: 'method not allowed' } });
         return;
       }
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      let parsed = null;
+      try { parsed = JSON.parse(body); } catch { parsed = null; }
       if (clientId === '') {
         writeJson(res, 409, { ok: false, error: { code: 'client-not-configured', message: 'No Cloudflare OAuth client ID is configured.' } });
         return;
       }
-      const started = await startSignIn(ctx, clientId);
+      const started = await startSignIn(ctx, clientId, safeReturnTo(parsed && parsed.returnTo));
       writeJson(res, 200, { ok: true, value: started });
       return;
     }
@@ -842,6 +884,7 @@ async function handleRequest(req, res, peer, ctx, clientId) {
       ? error.status
       : 500;
     const message = error && error.message ? error.message : 'Unexpected error.';
+    console.error(`cloudflare-builds: request failed (${status}): ${message}`);
     ctx.logger?.warn?.(`cloudflare-builds: request failed (${status}): ${message}`);
     writeJson(res, status, {
       ok: false,

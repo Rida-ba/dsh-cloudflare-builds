@@ -631,7 +631,11 @@ a.cfb-sec-name:hover { text-decoration: underline; }
 
       const startSignIn = useCallback(async () => {
         setSignInState('waiting');
-        const result = await api('oauth/start', { method: 'POST' });
+        const result = await api('oauth/start', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ returnTo: location.origin }),
+        });
         if (!mounted.current) return;
         if (!result.ok || !result.value || typeof result.value.authUrl !== 'string') {
           setSignInState('error');
