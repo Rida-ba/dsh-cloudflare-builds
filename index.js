@@ -315,6 +315,7 @@ async function listAccounts(accessToken, signal) {
  */
 let pendingSignIn = null;
 let callbackServer = null;
+let callbackCloseTimer = null;
 let callbackCtx = null;
 let callbackClientId = null;
 
@@ -329,8 +330,49 @@ function closeCallbackServer() {
   try { server.close(); } catch { /* already closed */ }
 }
 
+/** Dispose delays the actual close. A plugin reload (effect re-run or a full
+ *  module reload from a deploy) normally re-applies within seconds, and
+ *  cancelling here keeps 127.0.0.1:14567 answered the whole time. If nobody
+ *  re-applies, the outgoing server keeps answering redirects with the styled
+ *  holding pages until the timer fires, so a reload window can never turn
+ *  into a dead port and a browser error page. */
+function scheduleCallbackServerClose(delayMs = 10_000) {
+  if (callbackCloseTimer) clearTimeout(callbackCloseTimer);
+  callbackCloseTimer = setTimeout(() => {
+    callbackCloseTimer = null;
+    closeCallbackServer();
+  }, delayMs);
+  callbackCloseTimer.unref?.();
+}
+
 function signinLog(message) {
   try { appendFileSync('/tmp/dsh-cloudflare-signin.log', `${new Date().toISOString()} ${message}\n`); } catch { /* diagnostics only */ }
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** One bind attempt. Returns false on EADDRINUSE (a zombie server from a
+ *  just-disposed plugin instance still holds the port until its delayed
+ *  close fires) and throws on any other failure. */
+async function bindCallbackServerOnce() {
+  const server = createServer((req, res) => {
+    void handleOAuthCallback(req, res);
+  });
+  server.on('error', (error) => signinLog(`server error ${error && error.message ? error.message : error}`));
+  server.on('close', () => signinLog('server close event'));
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(OAUTH_CALLBACK_PORT, '127.0.0.1', resolve);
+    });
+  } catch (error) {
+    try { server.close(); } catch { /* never bound */ }
+    if (error && error.code === 'EADDRINUSE') return false;
+    throw new Error(`Could not open the sign-in listener on 127.0.0.1:${OAUTH_CALLBACK_PORT} (${error && error.message ? error.message : 'unknown error'}). Please try again.`);
+  }
+  callbackServer = server;
+  signinLog(`listening on 127.0.0.1:${OAUTH_CALLBACK_PORT}`);
+  return true;
 }
 
 function closePendingSignIn(reason = 'unknown') {
@@ -388,22 +430,14 @@ function holdingPageHtml({ spinner = false, title, body, closable = true }) {
  *  startSignIn as a retry path if the startup bind failed. */
 async function ensureCallbackServer() {
   if (callbackServer) return;
-  const server = createServer((req, res) => {
-    void handleOAuthCallback(req, res);
-  });
-  server.on('error', (error) => signinLog(`server error ${error && error.message ? error.message : error}`));
-  server.on('close', () => signinLog('server close event'));
-  try {
-    await new Promise((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(OAUTH_CALLBACK_PORT, '127.0.0.1', resolve);
-    });
-  } catch (error) {
-    try { server.close(); } catch { /* never bound */ }
-    throw new Error(`Could not open the sign-in listener on 127.0.0.1:${OAUTH_CALLBACK_PORT} (${error && error.message ? error.message : 'unknown error'}). Please try again.`);
+  // Retry past a zombie's delayed close (fires 10s after dispose) so a
+  // reload never turns into a failed bind or a dead port.
+  const delays = [0, 1000, 4000, 10_500];
+  for (const delay of delays) {
+    if (delay > 0) await sleep(delay);
+    if (await bindCallbackServerOnce()) return;
   }
-  callbackServer = server;
-  signinLog(`listening on 127.0.0.1:${OAUTH_CALLBACK_PORT}`);
+  throw new Error(`Could not open the sign-in listener on 127.0.0.1:${OAUTH_CALLBACK_PORT} (port still busy). Please try again.`);
 }
 
 async function startSignIn(ctx, clientId, returnTo = null) {
@@ -1028,6 +1062,9 @@ async function handleRequest(req, res, peer, ctx, clientId) {
 export function apply(ctx, config) {
   const clientId = resolveClientId(config);
   ctx.effect(() => {
+    // A re-apply within the delayed-close window cancels the scheduled
+    // close: the port was never dead between dispose and re-apply.
+    if (callbackCloseTimer) { clearTimeout(callbackCloseTimer); callbackCloseTimer = null; }
     // Bind the callback listener at load, not at first sign-in: the port
     // answers from the moment the plugin is enabled, so an authorize click
     // on a stale tab can never hit a dead port and render a browser error
@@ -1051,7 +1088,7 @@ export function apply(ctx, config) {
     return () => {
       try { unregister?.(); } catch { /* already unregistered */ }
       closePendingSignIn();
-      closeCallbackServer();
+      scheduleCallbackServerClose();
     };
   }, 'cloudflare-builds: api route');
 }
