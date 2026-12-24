@@ -25,7 +25,9 @@
  * client ID is a public identifier, supplied as plugin config
  * (`clientId`) or CLOUDFLARE_OAUTH_CLIENT_ID; register a public OAuth
  * client with redirect URI http://127.0.0.1:14567/callback and scopes
- * workers_builds:read, pages:read, account:read.
+ * workers-ci.read, page.read, workers-scripts.metadata_read,
+ * account-settings.read (dashboard: Workers CI Read, Pages Read,
+ * Workers Metadata Read, Account Settings Read).
  */
 
 import { createHash, randomBytes } from 'node:crypto';
@@ -138,7 +140,7 @@ async function mapPool(items, limit, worker) {
 const OAUTH_AUTH_URL = 'https://dash.cloudflare.com/oauth2/auth';
 const OAUTH_TOKEN_URL = 'https://dash.cloudflare.com/oauth2/token';
 const OAUTH_REVOKE_URL = 'https://dash.cloudflare.com/oauth2/revoke';
-const OAUTH_SCOPES = ['workers_builds:read', 'pages:read', 'account:read'];
+const OAUTH_SCOPES = ['workers-ci.read', 'page.read', 'workers-scripts.metadata_read', 'account-settings.read'];
 const OAUTH_CALLBACK_PORT = 14567;
 const OAUTH_CALLBACK_URI = `http://127.0.0.1:${OAUTH_CALLBACK_PORT}/callback`;
 const OAUTH_PENDING_TTL_MS = 10 * 60 * 1000;
