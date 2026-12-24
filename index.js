@@ -400,7 +400,11 @@ function oauthCallbackPage(ok, message, returnTo = null) {
     : '';
   return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head>`
     + `<body style="font-family:sans-serif;padding:2rem"><h1>${title}</h1><p>${message}</p>`
-    + `<p>You can close this tab and return to DSH.</p>${script}</body></html>`;
+    + (ok
+      ? `<p>The DSH plugin updates by itself — close this window, the deployment list loads on its own.</p>`
+      : `<p>Go back to DSH and press Sign in again to retry.</p>`)
+    + `<button onclick="window.close()" style="font:inherit;padding:.5rem 1rem;cursor:pointer">Close window</button>`
+    + `${script}</body></html>`;
 }
 
 async function handleOAuthCallback(req, res, ctx, clientId, expectedState, verifier) {

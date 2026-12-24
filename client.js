@@ -634,6 +634,17 @@ a.cfb-sec-name:hover { text-decoration: underline; }
         // Open the popup synchronously inside the click gesture so browser
         // popup blockers allow it, then navigate it once the URL arrives.
         const popup = window.open('about:blank', 'cfb-signin', 'popup=yes,width=520,height=640');
+        // Some browsers ignore the size features above; force the geometry
+        // (allowed because this window was opened by script) and center it.
+        const sizePopup = (w) => {
+          if (!w || w.closed) return;
+          try {
+            w.resizeTo(560, 720);
+            w.moveTo(Math.max(0, Math.round((window.screen.width - 560) / 2)),
+              Math.max(0, Math.round((window.screen.height - 720) / 2)));
+          } catch { /* browser refused */ }
+        };
+        sizePopup(popup);
         const result = await api('oauth/start', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -647,6 +658,7 @@ a.cfb-sec-name:hover { text-decoration: underline; }
         }
         if (popup && !popup.closed) {
           try { popup.location.replace(result.value.authUrl); } catch { /* user navigated */ }
+          sizePopup(popup);
         } else {
           window.open(result.value.authUrl, '_blank', 'noopener');
         }
