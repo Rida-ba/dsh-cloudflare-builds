@@ -277,7 +277,12 @@ async function getAccessToken(ctx, clientId) {
 }
 
 async function listAccounts(accessToken, signal) {
-  const result = await cfRequest(accessToken, '/user/accounts', signal);
+  let result;
+  try {
+    result = await cfRequest(accessToken, '/accounts', signal);
+  } catch {
+    result = await cfRequest(accessToken, '/user/accounts', signal);
+  }
   if (!Array.isArray(result)) return [];
   return result
     .filter((account) => account && typeof account.id === 'string' && account.id !== '')
