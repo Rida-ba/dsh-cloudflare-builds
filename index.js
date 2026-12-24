@@ -1018,10 +1018,11 @@ async function handleRequest(req, res, peer, ctx, clientId) {
       return;
     }
     if (sub === '/oauth/finish') {
-      // Remote-device completion: the GUI posts the address-bar URL of the
-      // consent tab's failed loopback redirect. Unlike the redirect itself
-      // this is a same-origin, authenticated request, so it passes the
-      // web server's cross-site fence.
+      // Remote-device completion: the GUI posts what the user copied from
+      // the consent tab's failed loopback redirect — the full address-bar
+      // URL, the query string, or just the code. Unlike the redirect itself
+      // this is a same-origin, authenticated request, so it passes the web
+      // server's cross-site fence.
       if (method !== 'POST') {
         writeJson(res, 405, { ok: false, error: { code: 'method-error', message: 'method not allowed' } });
         return;
@@ -1030,21 +1031,39 @@ async function handleRequest(req, res, peer, ctx, clientId) {
       for await (const chunk of req) body += chunk;
       let parsed = null;
       try { parsed = JSON.parse(body); } catch { parsed = null; }
-      const raw = parsed && typeof parsed.url === 'string' ? parsed.url.trim() : '';
+      const raw = parsed && typeof parsed.url === 'string' ? parsed.url.trim()
+        : parsed && typeof parsed.code === 'string' ? parsed.code.trim() : '';
       if (raw === '') {
-        writeJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'url is required' } });
+        writeJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'Paste the code (or the full callback link) first.' } });
         return;
       }
-      const qIndex = raw.indexOf('?');
-      const params = new URLSearchParams(qIndex === -1 ? raw : raw.slice(qIndex + 1));
-      const state = params.get('state') ?? '';
-      const code = params.get('code') ?? '';
-      const oauthError = params.get('error') ?? '';
-      if (state === '' && code === '' && oauthError === '') {
-        writeJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'no OAuth callback parameters in the pasted link' } });
+      let state = '';
+      let code = '';
+      let oauthError = '';
+      let bareCode = false;
+      if (raw.includes('=') || raw.includes('?')) {
+        const qIndex = raw.indexOf('?');
+        const params = new URLSearchParams(qIndex === -1 ? raw : raw.slice(qIndex + 1));
+        state = params.get('state') ?? '';
+        code = params.get('code') ?? '';
+        oauthError = params.get('error') ?? '';
+        if (state === '' && code === '' && oauthError === '') {
+          writeJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'No OAuth callback parameters in what was pasted.' } });
+          return;
+        }
+      } else if (!/\s/.test(raw)) {
+        // Bare code: the single-use authorization code is itself the secret,
+        // so the state check can safely fall back to the pending flow's
+        // stored state (completePendingSignIn still rejects when no flow
+        // is pending, and the PKCE verifier is held server-side).
+        bareCode = true;
+        code = raw;
+        state = pendingSignIn ? pendingSignIn.state : '';
+      } else {
+        writeJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'That does not look like a sign-in code or callback link.' } });
         return;
       }
-      signinLog(`finish from pasted url hasCode=${code !== ''} hasState=${state !== ''} oauthError=${oauthError}`);
+      signinLog(`finish from pasted ${bareCode ? 'bare code' : 'url'} hasCode=${code !== ''} hasState=${state !== ''} oauthError=${oauthError}`);
       const result = await completePendingSignIn(state, code, oauthError);
       if (result.ok) {
         writeJson(res, 200, { ok: true, value: { signedIn: true } });
@@ -1055,7 +1074,7 @@ async function handleRequest(req, res, peer, ctx, clientId) {
         return;
       }
       if (result.kind === 'mismatch') {
-        writeJson(res, 400, { ok: false, error: { code: 'state-mismatch', message: 'This link does not match the sign-in in progress. Press Sign in and paste the new link.' } });
+        writeJson(res, 400, { ok: false, error: { code: 'state-mismatch', message: 'That code does not match the sign-in in progress. Press Sign in and paste the new code.' } });
         return;
       }
       writeJson(res, 502, { ok: false, error: { code: 'exchange-failed', message: `Cloudflare rejected the sign-in: ${result.message}` } });

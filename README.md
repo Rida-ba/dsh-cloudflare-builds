@@ -37,7 +37,8 @@ client under their own account. The plugin's setup card walks through it:
 Signing in from another machine (e.g. a laptop reaching the DSH host over
 Tailscale) uses the same single loopback redirect URI: the consent tab's
 redirect to `127.0.0.1:14567` cannot connect on that machine, so the plugin
-shows a paste box — copy the full address from the tab and paste it to finish.
+shows a paste box — copy just the code (the long value after `code=` in
+that tab's address; the full address works too) and paste it to finish.
 No extra redirect URI is needed (a DSH route cannot receive the consent
 redirect: DSH fences cross-site navigations, so no `/api/oauth/callback`
 entry should be registered on the OAuth client).
