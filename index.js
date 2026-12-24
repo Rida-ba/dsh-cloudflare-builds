@@ -836,7 +836,7 @@ async function handleRequest(req, res, peer, ctx, clientId) {
 export function apply(ctx, config) {
   const clientId = resolveClientId(config);
   ctx.effect(() => {
-    ctx.webServer.register({
+    const unregister = ctx.webServer.register({
       kind: 'prefix',
       path: API_PREFIX,
       // Session-auth fence: the carrier applies Host/Origin checks and
@@ -845,9 +845,13 @@ export function apply(ctx, config) {
       auth: 'required',
       handler: (req, res, peer) => handleRequest(req, res, peer, ctx, clientId),
     });
-    // Unloading the plugin must free the loopback port: a pending sign-in
-    // left behind would hold 127.0.0.1:14567 and break the next attempt
-    // with EADDRINUSE (or answer with a stale state/verifier).
-    return () => closePendingSignIn();
+    // Unloading the plugin must unregister the route (register returns a
+    // disposer; dropping it leaves a duplicate prefix on re-enable) and
+    // free the loopback port: a pending sign-in left behind would hold
+    // 127.0.0.1:14567 and break the next attempt with EADDRINUSE.
+    return () => {
+      try { unregister?.(); } catch { /* already unregistered */ }
+      closePendingSignIn();
+    };
   }, 'cloudflare-builds: api route');
 }
