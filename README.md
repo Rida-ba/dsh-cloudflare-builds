@@ -26,7 +26,8 @@ client under their own account. The plugin's setup card walks through it:
    **Authorization Code**, token authentication method **None (PKCE)**,
    PKCE enabled, redirect URI
    `http://127.0.0.1:14567/callback`, scopes
-   `workers_builds:read`, `pages:read`, `account:read`.
+   Pages → Read, Workers Builds → Read, Workers → Metadata Read,
+   Account → Read.
 3. Copy the **client ID** from the client details page and paste it into
    the setup card's **Save client ID** field (or DSH Settings → this
    plugin's configuration, or `CLOUDFLARE_OAUTH_CLIENT_ID`).
