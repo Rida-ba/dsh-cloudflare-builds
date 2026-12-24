@@ -31,11 +31,13 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
-import { appendFileSync } from 'node:fs';
-import { createServer } from 'node:http';
-import { homedir } from 'node:os';
+import { appendFileSync, openSync, unlinkSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createServer as createNetServer } from 'node:net';
 import z from '@deepseek-ai/schemastery';
 
 export const name = 'dsh-cloudflare-builds';
@@ -314,35 +316,31 @@ async function listAccounts(accessToken, signal) {
  * server serves only the callback; the verifier never leaves this process.
  */
 let pendingSignIn = null;
-let callbackServer = null;
-let callbackCloseTimer = null;
 let callbackCtx = null;
 let callbackClientId = null;
 
-/** Close the callback listener itself (plugin dispose only). The listener is
- *  otherwise persistent for the plugin's lifetime so a stale or orphaned
- *  authorize redirect can never hit a dead port and render a browser error
- *  page: every redirect lands on a live port with a friendly page. */
-function closeCallbackServer() {
-  if (!callbackServer) return;
-  const server = callbackServer;
-  callbackServer = null;
-  try { server.close(); } catch { /* already closed */ }
-}
+// The loopback port is owned by a detached helper process (helper.cjs), not by
+// this module. Plugin reloads (deploys, hot reloads, disable/enable) used to
+// leave sub-second windows where 127.0.0.1:14567 had no listener and an
+// authorize redirect landing in one rendered the browser's own "can't connect"
+// page. The helper never reloads: it proxies callbacks here over a unix socket
+// and serves the styled holding pages itself whenever this module is away.
+// One helper per uid; it exits on its own after prolonged plugin silence.
+const CALLBACK_SOCK = join(tmpdir(), `dsh-cf-callback-${typeof process.getuid === 'function' ? process.getuid() : 0}.sock`);
+let callbackSocketServer = null;
+let helperLastSeen = 0;
+let helperSpawnAt = 0;
+const HELPER_STALE_MS = 15_000;
 
-/** Dispose delays the actual close. A plugin reload (effect re-run or a full
- *  module reload from a deploy) normally re-applies within seconds, and
- *  cancelling here keeps 127.0.0.1:14567 answered the whole time. If nobody
- *  re-applies, the outgoing server keeps answering redirects with the styled
- *  holding pages until the timer fires, so a reload window can never turn
- *  into a dead port and a browser error page. */
-function scheduleCallbackServerClose(delayMs = 10_000) {
-  if (callbackCloseTimer) clearTimeout(callbackCloseTimer);
-  callbackCloseTimer = setTimeout(() => {
-    callbackCloseTimer = null;
-    closeCallbackServer();
-  }, delayMs);
-  callbackCloseTimer.unref?.();
+/** Close the plugin side of the helper bridge (plugin dispose only). The
+ *  helper keeps the port and answers with styled pages while this module is
+ *  away, so disposing must not touch it. */
+function closeCallbackSocketServer() {
+  if (!callbackSocketServer) return;
+  const server = callbackSocketServer;
+  callbackSocketServer = null;
+  try { server.close(); } catch { /* already closed */ }
+  try { unlinkSync(CALLBACK_SOCK); } catch { /* never created */ }
 }
 
 function signinLog(message) {
@@ -351,28 +349,77 @@ function signinLog(message) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** One bind attempt. Returns false on EADDRINUSE (a zombie server from a
- *  just-disposed plugin instance still holds the port until its delayed
- *  close fires) and throws on any other failure. */
-async function bindCallbackServerOnce() {
-  const server = createServer((req, res) => {
-    void handleOAuthCallback(req, res);
-  });
-  server.on('error', (error) => signinLog(`server error ${error && error.message ? error.message : error}`));
-  server.on('close', () => signinLog('server close event'));
-  try {
-    await new Promise((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(OAUTH_CALLBACK_PORT, '127.0.0.1', resolve);
+/** Unix socket the helper dials to reach this module (requests + heartbeats,
+ *  one JSON object per line). Re-created on every apply: a stale socket file
+ *  from a disposed instance must not keep the helper dialing into nothing. */
+function ensureCallbackSocketServer() {
+  if (callbackSocketServer) return;
+  try { unlinkSync(CALLBACK_SOCK); } catch { /* none */ }
+  const server = createNetServer((sock) => {
+    helperLastSeen = Date.now();
+    let buf = '';
+    sock.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      let nl;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        if (line !== '') void handleHelperMessage(line, sock);
+      }
     });
-  } catch (error) {
-    try { server.close(); } catch { /* never bound */ }
-    if (error && error.code === 'EADDRINUSE') return false;
-    throw new Error(`Could not open the sign-in listener on 127.0.0.1:${OAUTH_CALLBACK_PORT} (${error && error.message ? error.message : 'unknown error'}). Please try again.`);
+    sock.on('error', () => { /* helper gone */ });
+  });
+  server.on('error', (error) => signinLog(`helper socket error ${error && error.message ? error.message : error}`));
+  server.listen(CALLBACK_SOCK);
+  callbackSocketServer = server;
+  signinLog(`helper socket listening ${CALLBACK_SOCK}`);
+}
+
+async function handleHelperMessage(line, sock) {
+  let msg = null;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (msg && msg.hb) {
+    try { sock.end(`${JSON.stringify({ hb: 1 })}\n`); } catch { /* closed */ }
+    return;
   }
-  callbackServer = server;
-  signinLog(`listening on 127.0.0.1:${OAUTH_CALLBACK_PORT}`);
-  return true;
+  try {
+    const result = await runCallbackRequest(msg ?? {});
+    sock.end(`${JSON.stringify(result)}\n`);
+  } catch (error) {
+    const message = error && error.message ? error.message : String(error);
+    try {
+      sock.end(`${JSON.stringify({ status: 502, headers: { 'content-type': 'text/plain' }, body: Buffer.from(message).toString('base64') })}\n`);
+    } catch { /* closed */ }
+  }
+}
+
+/** Spawn the port-owning helper if none answered recently. Throttled so a
+ *  reload storm cannot fork helpers; extras exit on their own when the port
+ *  stays busy (see helper.cjs bind retry). */
+function ensureCallbackHelper() {
+  const now = Date.now();
+  if (now - helperLastSeen < HELPER_STALE_MS) return;
+  if (now - helperSpawnAt < 5_000) return;
+  helperSpawnAt = now;
+  try {
+    const helperPath = fileURLToPath(new URL('./helper.cjs', import.meta.url));
+    // The plugin package is "type": "module", so the helper must carry a .cjs
+    // extension; stdio goes to a log file so a helper crash is diagnosable.
+    let helperStdio = 'ignore';
+    try {
+      const fd = openSync('/tmp/dsh-cf-helper.log', 'a');
+      helperStdio = [fd, fd, fd];
+    } catch { /* fall back to ignore */ }
+    const child = spawn(process.execPath, [helperPath, CALLBACK_SOCK], {
+      detached: true,
+      stdio: helperStdio,
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+    });
+    child.unref();
+    signinLog(`helper spawned pid=${child.pid}`);
+  } catch (error) {
+    signinLog(`helper spawn failed ${error && error.message ? error.message : error}`);
+  }
 }
 
 function closePendingSignIn(reason = 'unknown') {
@@ -425,19 +472,19 @@ function holdingPageHtml({ spinner = false, title, body, closable = true }) {
     + '</div></body></html>';
 }
 
-/** Bind the loopback listener. Called at plugin load (so the port answers
- *  from the first millisecond the plugin is enabled) and awaited again by
- *  startSignIn as a retry path if the startup bind failed. */
+/** Bring up the bridge: socket server, then helper. Called at plugin load and
+ *  awaited again by startSignIn so a failed helper surfaces as a sign-in
+ *  error instead of a silent dead port. */
 async function ensureCallbackServer() {
-  if (callbackServer) return;
-  // Retry past a zombie's delayed close (fires 10s after dispose) so a
-  // reload never turns into a failed bind or a dead port.
-  const delays = [0, 1000, 4000, 10_500];
-  for (const delay of delays) {
-    if (delay > 0) await sleep(delay);
-    if (await bindCallbackServerOnce()) return;
+  ensureCallbackSocketServer();
+  ensureCallbackHelper();
+  // A surviving helper from a previous instance heartbeats every 5s, so the
+  // wait has to outlast one interval; a freshly spawned one announces
+  // immediately (see helper.cjs).
+  for (let i = 0; i < 16 && Date.now() - helperLastSeen > HELPER_STALE_MS; i++) await sleep(500);
+  if (Date.now() - helperLastSeen > HELPER_STALE_MS) {
+    throw new Error(`The sign-in helper on 127.0.0.1:${OAUTH_CALLBACK_PORT} is not answering. Please try again.`);
   }
-  throw new Error(`Could not open the sign-in listener on 127.0.0.1:${OAUTH_CALLBACK_PORT} (port still busy). Please try again.`);
 }
 
 async function startSignIn(ctx, clientId, returnTo = null) {
@@ -522,48 +569,50 @@ function oauthCallbackPage(kind, message, returnTo = null) {
   });
 }
 
-async function handleOAuthCallback(req, res) {
-  signinLog(`callback hit path=${(req.url ?? '').split('?')[0]} hasCode=${(req.url ?? '').includes('code=')} hasError=${(req.url ?? '').includes('error=')}`);
-  const url = new URL(req.url ?? '/', `http://127.0.0.1:${OAUTH_CALLBACK_PORT}`);
-  if (url.pathname !== '/callback') {
-    res.writeHead(404, { 'content-type': 'text/plain' });
-    res.end('not found');
-    return;
-  }
+/** Handle one proxied callback request (helper.cjs dials the unix socket with
+ *  the request as JSON). Returns {status, headers, body: base64} for the
+ *  helper to write back; no sockets or res objects cross the boundary. */
+async function runCallbackRequest(msg) {
+  const rawUrl = typeof msg.url === 'string' ? msg.url : '/';
+  signinLog(`callback hit path=${rawUrl.split('?')[0]} hasCode=${rawUrl.includes('code=')} hasError=${rawUrl.includes('error=')}`);
+  const html = (status, body) => ({
+    status,
+    headers: { 'content-type': 'text/html; charset=utf-8' },
+    body: Buffer.from(body, 'utf8').toString('base64'),
+  });
+  const plain = (status, text) => ({
+    status,
+    headers: { 'content-type': 'text/plain' },
+    body: Buffer.from(text, 'utf8').toString('base64'),
+  });
+  const url = new URL(rawUrl, `http://127.0.0.1:${OAUTH_CALLBACK_PORT}`);
+  if (url.pathname !== '/callback') return plain(404, 'not found');
   const state = url.searchParams.get('state') ?? '';
   const code = url.searchParams.get('code') ?? '';
   const oauthError = url.searchParams.get('error') ?? '';
   if (state === '' && code === '' && oauthError === '') {
     // Bare probe (browser prefetch, health check): answer without
     // destroying the pending sign-in.
-    res.writeHead(404, { 'content-type': 'text/plain' });
-    res.end('not found');
-    return;
+    return plain(404, 'not found');
   }
   const pending = pendingSignIn;
   if (!pending) {
     // No sign-in in flight (expired, replaced, or plugin restarted): a stale
     // or orphaned authorize redirect still gets a friendly page here.
     signinLog('callback without pending sign-in');
-    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-    res.end(oauthCallbackPage('stale'));
-    return;
+    return html(200, oauthCallbackPage('stale'));
   }
   const expectedState = pending.state;
   const verifier = pending.verifier;
   if (state !== expectedState || code === '' || oauthError !== '') {
     signinLog(`callback rejected stateMatch=${state === expectedState} hasCode=${code !== ''} oauthError=${oauthError}`);
-    res.writeHead(400, { 'content-type': 'text/html; charset=utf-8' });
-    res.end(oauthCallbackPage('mismatch'));
-    return;
+    return html(400, oauthCallbackPage('mismatch'));
   }
   if (pendingSignIn && pendingSignIn.completed === true) {
     // Grace window: this sign-in already succeeded; answer repeat visits
     // (duplicate tabs, Back/refresh) with the success page, no re-exchange.
     signinLog('repeat callback served from grace window');
-    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-    res.end(oauthCallbackPage('success', 'Your Cloudflare account is connected.', pendingSignIn.returnTo));
-    return;
+    return html(200, oauthCallbackPage('success', 'Your Cloudflare account is connected.', pendingSignIn.returnTo));
   }
   try {
     const tokens = await exchangeCode(callbackClientId ?? '', code, verifier);
@@ -574,13 +623,11 @@ async function handleOAuthCallback(req, res) {
   } catch (error) {
     signinLog(`exchange failed ${error && error.message ? error.message : error}`);
     closePendingSignIn('callback');
-    res.writeHead(502, { 'content-type': 'text/html; charset=utf-8' });
-    res.end(oauthCallbackPage('failed', `Cloudflare rejected the sign-in: ${error && error.message ? error.message : 'unknown error'}`));
-    return;
+    return html(502, oauthCallbackPage('failed', `Cloudflare rejected the sign-in: ${error && error.message ? error.message : 'unknown error'}`));
   }
-  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-  res.end(oauthCallbackPage('success', 'Your Cloudflare account is connected.', pendingSignIn ? pendingSignIn.returnTo : null));
+  const returnTo = pendingSignIn ? pendingSignIn.returnTo : null;
   if (pendingSignIn) finishSignInPending(pendingSignIn);
+  return html(200, oauthCallbackPage('success', 'Your Cloudflare account is connected.', returnTo));
 }
 
 /** Sign-in state for the UI: booleans and account ids only, never tokens. */
@@ -1062,15 +1109,12 @@ async function handleRequest(req, res, peer, ctx, clientId) {
 export function apply(ctx, config) {
   const clientId = resolveClientId(config);
   ctx.effect(() => {
-    // A re-apply within the delayed-close window cancels the scheduled
-    // close: the port was never dead between dispose and re-apply.
-    if (callbackCloseTimer) { clearTimeout(callbackCloseTimer); callbackCloseTimer = null; }
-    // Bind the callback listener at load, not at first sign-in: the port
-    // answers from the moment the plugin is enabled, so an authorize click
-    // on a stale tab can never hit a dead port and render a browser error
-    // page — it always lands on a styled holding page instead.
+    // Bring up the helper bridge at load, not at first sign-in: the port
+    // is owned by the helper process and answers from the moment the plugin
+    // is enabled, so an authorize click on a stale tab or mid-reload always
+    // lands on a styled holding page instead of a browser error page.
     void ensureCallbackServer().catch((error) => {
-      signinLog(`startup bind failed ${error && error.message ? error.message : error}`);
+      signinLog(`startup bridge failed ${error && error.message ? error.message : error}`);
     });
     const unregister = ctx.webServer.register({
       kind: 'prefix',
@@ -1082,13 +1126,14 @@ export function apply(ctx, config) {
       handler: (req, res, peer) => handleRequest(req, res, peer, ctx, clientId),
     });
     // Unloading the plugin must unregister the route (register returns a
-    // disposer; dropping it leaves a duplicate prefix on re-enable) and
-    // free the loopback port: a pending sign-in left behind would hold
-    // 127.0.0.1:14567 and break the next attempt with EADDRINUSE.
+    // disposer; dropping it leaves a duplicate prefix on re-enable) and drop
+    // the helper bridge. The helper process itself keeps the port and serves
+    // styled pages while this module is away; it exits on its own once the
+    // plugin has been silent for longer than its grace window.
     return () => {
       try { unregister?.(); } catch { /* already unregistered */ }
       closePendingSignIn();
-      scheduleCallbackServerClose();
+      closeCallbackSocketServer();
     };
   }, 'cloudflare-builds: api route');
 }
