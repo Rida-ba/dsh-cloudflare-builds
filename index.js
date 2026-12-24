@@ -43,7 +43,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
-import { appendFileSync, openSync, unlinkSync } from 'node:fs';
+import { appendFileSync, existsSync, openSync, unlinkSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -486,6 +486,13 @@ function holdingPageHtml({ spinner = false, title, body, closable = true }) {
  *  awaited again by startSignIn so a failed helper surfaces as a sign-in
  *  error instead of a silent dead port. */
 async function ensureCallbackServer() {
+  // Fail fast with a diagnosable message when the install is missing the
+  // port-owning helper (e.g. an older package whose "files" omitted it):
+  // without it there is no listener on 127.0.0.1:14567 and the consent
+  // redirect renders the browser's own "can't connect" page.
+  if (!existsSync(fileURLToPath(new URL('./helper.cjs', import.meta.url)))) {
+    throw new Error('The sign-in helper (helper.cjs) is missing from this plugin install. Reinstall the plugin, then try again.');
+  }
   ensureCallbackSocketServer();
   ensureCallbackHelper();
   // A surviving helper from a previous instance heartbeats every 5s, so the
