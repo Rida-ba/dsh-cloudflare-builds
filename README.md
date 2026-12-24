@@ -34,6 +34,14 @@ client under their own account. The plugin's setup card walks through it:
    plugin's configuration, or `CLOUDFLARE_OAUTH_CLIENT_ID`).
 4. Click **Sign in with Cloudflare** and consent in the browser.
 
+Signing in from another machine (e.g. a laptop reaching the DSH host over
+Tailscale) uses the same single loopback redirect URI: the consent tab's
+redirect to `127.0.0.1:14567` cannot connect on that machine, so the plugin
+shows a paste box — copy the full address from the tab and paste it to finish.
+No extra redirect URI is needed (a DSH route cannot receive the consent
+redirect: DSH fences cross-site navigations, so no `/api/oauth/callback`
+entry should be registered on the OAuth client).
+
 The host runs OAuth 2.0 Authorization Code + PKCE on a loopback listener
 (`127.0.0.1:14567`). The refresh token is stored host-side in DSH's
 credentials store; access tokens live in memory only and never reach the

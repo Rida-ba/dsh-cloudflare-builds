@@ -11,6 +11,8 @@
  *   GET    /cloudflare-builds/api/session-workspace?sessionId=… -> whether a
  *                                                session belongs to the target workspace
  *   POST   /cloudflare-builds/api/oauth/start  -> begin a browser sign-in (PKCE)
+ *   POST   /cloudflare-builds/api/oauth/finish -> complete a sign-in from a
+ *                                                pasted callback link (remote browsers)
  *   GET    /cloudflare-builds/api/oauth/status -> sign-in state for polling
  *   POST   /cloudflare-builds/api/oauth/account -> select the account to list
  *   POST   /cloudflare-builds/api/oauth/signout -> revoke and forget the grant
@@ -28,6 +30,14 @@
  * workers-ci.read, page.read, workers-scripts.metadata_read,
  * account-settings.read (dashboard: Workers CI Read, Pages Read,
  * Workers Metadata Read, Account Settings Read).
+ *
+ * Remote-device sign-in: the DSH web server rejects cross-site navigations
+ * (Sec-Fetch-Site: cross-site -> 403, before route dispatch, anonymous
+ * routes included), so the consent redirect can never land on a DSH route
+ * from dash.cloudflare.com. A browser on another machine therefore uses the
+ * loopback redirect, which fails to connect there; the user pastes the
+ * resulting address-bar URL into the GUI, and /oauth/finish completes the
+ * same pending PKCE flow host-side as a same-origin request.
  */
 
 import { createHash, randomBytes } from 'node:crypto';
@@ -569,6 +579,42 @@ function oauthCallbackPage(kind, message, returnTo = null) {
   });
 }
 
+/** Shared completion tail of both callback carriers (the loopback helper
+ *  listener and the /oauth/finish pasted-link route). Returns
+ *  {ok:true, returnTo} or {ok:false, kind:'stale'|'mismatch'|'failed', message?}. */
+async function completePendingSignIn(state, code, oauthError) {
+  const pending = pendingSignIn;
+  if (!pending) {
+    signinLog('callback without pending sign-in');
+    return { ok: false, kind: 'stale' };
+  }
+  if (state !== pending.state || code === '' || oauthError !== '') {
+    signinLog(`callback rejected stateMatch=${state === pending.state} hasCode=${code !== ''} oauthError=${oauthError}`);
+    return { ok: false, kind: 'mismatch' };
+  }
+  if (pendingSignIn && pendingSignIn.completed === true) {
+    // Grace window: this sign-in already succeeded; answer repeat visits
+    // (duplicate tabs, Back/refresh) without re-exchanging.
+    signinLog('repeat callback served from grace window');
+    return { ok: true, returnTo: pendingSignIn.returnTo };
+  }
+  try {
+    const tokens = await exchangeCode(callbackClientId ?? '', code, pending.verifier);
+    signinLog(`exchange ok hasRefresh=${typeof tokens.refresh_token === 'string' && tokens.refresh_token !== ''} hasAccess=${typeof tokens.access_token === 'string'}`);
+    await storeGrant(callbackCtx, { refreshToken: tokens.refresh_token });
+    signinLog('grant stored');
+    accessTokenCache = null;
+  } catch (error) {
+    const message = error && error.message ? error.message : 'unknown error';
+    signinLog(`exchange failed ${message}`);
+    closePendingSignIn('callback');
+    return { ok: false, kind: 'failed', message };
+  }
+  const returnTo = pendingSignIn ? pendingSignIn.returnTo : null;
+  if (pendingSignIn) finishSignInPending(pendingSignIn);
+  return { ok: true, returnTo };
+}
+
 /** Handle one proxied callback request (helper.cjs dials the unix socket with
  *  the request as JSON). Returns {status, headers, body: base64} for the
  *  helper to write back; no sockets or res objects cross the boundary. */
@@ -595,39 +641,13 @@ async function runCallbackRequest(msg) {
     // destroying the pending sign-in.
     return plain(404, 'not found');
   }
-  const pending = pendingSignIn;
-  if (!pending) {
-    // No sign-in in flight (expired, replaced, or plugin restarted): a stale
-    // or orphaned authorize redirect still gets a friendly page here.
-    signinLog('callback without pending sign-in');
-    return html(200, oauthCallbackPage('stale'));
-  }
-  const expectedState = pending.state;
-  const verifier = pending.verifier;
-  if (state !== expectedState || code === '' || oauthError !== '') {
-    signinLog(`callback rejected stateMatch=${state === expectedState} hasCode=${code !== ''} oauthError=${oauthError}`);
-    return html(400, oauthCallbackPage('mismatch'));
-  }
-  if (pendingSignIn && pendingSignIn.completed === true) {
-    // Grace window: this sign-in already succeeded; answer repeat visits
-    // (duplicate tabs, Back/refresh) with the success page, no re-exchange.
-    signinLog('repeat callback served from grace window');
-    return html(200, oauthCallbackPage('success', 'Your Cloudflare account is connected.', pendingSignIn.returnTo));
-  }
-  try {
-    const tokens = await exchangeCode(callbackClientId ?? '', code, verifier);
-    signinLog(`exchange ok hasRefresh=${typeof tokens.refresh_token === 'string' && tokens.refresh_token !== ''} hasAccess=${typeof tokens.access_token === 'string'}`);
-    await storeGrant(callbackCtx, { refreshToken: tokens.refresh_token });
-    signinLog('grant stored');
-    accessTokenCache = null;
-  } catch (error) {
-    signinLog(`exchange failed ${error && error.message ? error.message : error}`);
-    closePendingSignIn('callback');
-    return html(502, oauthCallbackPage('failed', `Cloudflare rejected the sign-in: ${error && error.message ? error.message : 'unknown error'}`));
-  }
-  const returnTo = pendingSignIn ? pendingSignIn.returnTo : null;
-  if (pendingSignIn) finishSignInPending(pendingSignIn);
-  return html(200, oauthCallbackPage('success', 'Your Cloudflare account is connected.', returnTo));
+  const result = await completePendingSignIn(state, code, oauthError);
+  if (result.ok) return html(200, oauthCallbackPage('success', 'Your Cloudflare account is connected.', result.returnTo));
+  // No sign-in in flight (expired, replaced, or plugin restarted): a stale
+  // or orphaned authorize redirect still gets a friendly page here.
+  if (result.kind === 'stale') return html(200, oauthCallbackPage('stale'));
+  if (result.kind === 'mismatch') return html(400, oauthCallbackPage('mismatch'));
+  return html(502, oauthCallbackPage('failed', `Cloudflare rejected the sign-in: ${result.message}`));
 }
 
 /** Sign-in state for the UI: booleans and account ids only, never tokens. */
@@ -995,6 +1015,50 @@ async function handleRequest(req, res, peer, ctx, clientId) {
       }
       await editor.edit(entry, (current) => ({ ...current, clientId }));
       writeJson(res, 200, { ok: true, value: { saved: true } });
+      return;
+    }
+    if (sub === '/oauth/finish') {
+      // Remote-device completion: the GUI posts the address-bar URL of the
+      // consent tab's failed loopback redirect. Unlike the redirect itself
+      // this is a same-origin, authenticated request, so it passes the
+      // web server's cross-site fence.
+      if (method !== 'POST') {
+        writeJson(res, 405, { ok: false, error: { code: 'method-error', message: 'method not allowed' } });
+        return;
+      }
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      let parsed = null;
+      try { parsed = JSON.parse(body); } catch { parsed = null; }
+      const raw = parsed && typeof parsed.url === 'string' ? parsed.url.trim() : '';
+      if (raw === '') {
+        writeJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'url is required' } });
+        return;
+      }
+      const qIndex = raw.indexOf('?');
+      const params = new URLSearchParams(qIndex === -1 ? raw : raw.slice(qIndex + 1));
+      const state = params.get('state') ?? '';
+      const code = params.get('code') ?? '';
+      const oauthError = params.get('error') ?? '';
+      if (state === '' && code === '' && oauthError === '') {
+        writeJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'no OAuth callback parameters in the pasted link' } });
+        return;
+      }
+      signinLog(`finish from pasted url hasCode=${code !== ''} hasState=${state !== ''} oauthError=${oauthError}`);
+      const result = await completePendingSignIn(state, code, oauthError);
+      if (result.ok) {
+        writeJson(res, 200, { ok: true, value: { signedIn: true } });
+        return;
+      }
+      if (result.kind === 'stale') {
+        writeJson(res, 409, { ok: false, error: { code: 'sign-in-expired', message: 'That sign-in window is no longer active. Press Sign in to start a new one.' } });
+        return;
+      }
+      if (result.kind === 'mismatch') {
+        writeJson(res, 400, { ok: false, error: { code: 'state-mismatch', message: 'This link does not match the sign-in in progress. Press Sign in and paste the new link.' } });
+        return;
+      }
+      writeJson(res, 502, { ok: false, error: { code: 'exchange-failed', message: `Cloudflare rejected the sign-in: ${result.message}` } });
       return;
     }
     if (sub === '/oauth/start') {
