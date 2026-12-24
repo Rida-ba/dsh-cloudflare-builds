@@ -143,7 +143,7 @@ const OAUTH_REVOKE_URL = 'https://dash.cloudflare.com/oauth2/revoke';
 const OAUTH_SCOPES = ['workers-ci.read', 'page.read', 'workers-scripts.metadata_read', 'account-settings.read'];
 const OAUTH_CALLBACK_PORT = 14567;
 const OAUTH_CALLBACK_URI = `http://127.0.0.1:${OAUTH_CALLBACK_PORT}/callback`;
-const OAUTH_PENDING_TTL_MS = 10 * 60 * 1000;
+const OAUTH_PENDING_TTL_MS = 15 * 60 * 1000;
 
 function resolveClientId(config) {
   const fromConfig = config && typeof config.clientId === 'string' ? config.clientId.trim() : '';
@@ -313,10 +313,15 @@ async function startSignIn(ctx, clientId) {
   const server = createServer((req, res) => {
     void handleOAuthCallback(req, res, ctx, clientId, state, verifier);
   });
-  await new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(OAUTH_CALLBACK_PORT, '127.0.0.1', resolve);
-  });
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(OAUTH_CALLBACK_PORT, '127.0.0.1', resolve);
+    });
+  } catch (error) {
+    try { server.close(); } catch { /* never bound */ }
+    throw new Error(`Could not open the sign-in listener on 127.0.0.1:${OAUTH_CALLBACK_PORT} (${error && error.message ? error.message : 'unknown error'}). Please try again.`);
+  }
   const expiresAt = Date.now() + OAUTH_PENDING_TTL_MS;
   const timer = setTimeout(() => {
     if (pendingSignIn && pendingSignIn.expiresAt === expiresAt) closePendingSignIn();
@@ -830,13 +835,19 @@ async function handleRequest(req, res, peer, ctx, clientId) {
 
 export function apply(ctx, config) {
   const clientId = resolveClientId(config);
-  ctx.effect(() => ctx.webServer.register({
-    kind: 'prefix',
-    path: API_PREFIX,
-    // Session-auth fence: the carrier applies Host/Origin checks and
-    // credential verification and passes the admitted Peer to the handler,
-    // which fails closed when no Peer arrives.
-    auth: 'required',
-    handler: (req, res, peer) => handleRequest(req, res, peer, ctx, clientId),
-  }), 'cloudflare-builds: api route');
+  ctx.effect(() => {
+    ctx.webServer.register({
+      kind: 'prefix',
+      path: API_PREFIX,
+      // Session-auth fence: the carrier applies Host/Origin checks and
+      // credential verification and passes the admitted Peer to the handler,
+      // which fails closed when no Peer arrives.
+      auth: 'required',
+      handler: (req, res, peer) => handleRequest(req, res, peer, ctx, clientId),
+    });
+    // Unloading the plugin must free the loopback port: a pending sign-in
+    // left behind would hold 127.0.0.1:14567 and break the next attempt
+    // with EADDRINUSE (or answer with a stale state/verifier).
+    return () => closePendingSignIn();
+  }, 'cloudflare-builds: api route');
 }

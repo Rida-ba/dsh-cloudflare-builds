@@ -638,7 +638,7 @@ a.cfb-sec-name:hover { text-decoration: underline; }
           return;
         }
         window.open(result.value.authUrl, '_blank', 'noopener');
-        const deadline = Date.now() + 10 * 60 * 1000;
+        const deadline = Date.now() + 15 * 60 * 1000;
         const poll = async () => {
           if (!mounted.current) return;
           const status = await api('oauth/status');
