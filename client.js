@@ -63,7 +63,7 @@ window.__ModuleLoader__.load({
         clientIdSaved: 'Client ID saved. The plugin is restarting with it — try signing in again.',
         signIn: 'Sign in with Cloudflare',
         signingIn: 'Waiting for the browser sign-in…',
-        remoteBody: 'A new tab opened the Cloudflare authorization page — approve it there. You will then land on a page this browser cannot open (it tries to reach 127.0.0.1 on this machine). Copy just the code from that tab — the long value after code= in its address — and paste it below. (Pasting the full address works too.)',
+        remoteBody: 'A popup opened the Cloudflare authorization page — approve it there. You will then land on a page this browser cannot open (it tries to reach 127.0.0.1 on this machine). Copy just the code from that popup — the long value after code= in its address — and paste it below. (Pasting the full address works too.)',
         pastePlaceholder: 'cfoac_…',
         pasteFinish: 'Finish sign-in',
         pasteMissing: 'Paste the callback link first.',
@@ -120,7 +120,7 @@ window.__ModuleLoader__.load({
         clientIdSaved: '客户端 ID 已保存，插件正在用它重启——请再次尝试登录。',
         signIn: '使用 Cloudflare 登录',
         signingIn: '等待浏览器登录…',
-        remoteBody: '已在新标签页打开 Cloudflare 授权页，请在该页完成授权。随后浏览器会跳到一个打不开的页面（它要访问本机的 127.0.0.1）。请只复制该标签页地址中 code= 后面的那串长代码粘贴到下方即可（粘贴完整地址也可以）。',
+        remoteBody: '已在弹窗中打开 Cloudflare 授权页，请在该页完成授权。随后浏览器会跳到一个打不开的页面（它要访问本机的 127.0.0.1）。请只复制该弹窗地址中 code= 后面的那串长代码粘贴到下方即可（粘贴完整地址也可以）。',
         pastePlaceholder: 'cfoac_…',
         pasteFinish: '完成登录',
         pasteMissing: '请先粘贴回调链接。',
@@ -702,34 +702,13 @@ a.cfb-sec-name:hover { text-decoration: underline; }
       const startSignIn = useCallback(async () => {
         setSignInState('waiting');
         setRemoteError(null);
-        if (REMOTE_GUI) {
-          // Remote device: open the consent page in a new tab inside the
-          // click gesture. Its redirect back to 127.0.0.1 fails on this
-          // machine; the user pastes that address below and /oauth/finish
-          // completes it.
-          const tab = window.open('about:blank', 'cfb-signin-remote');
-          let started = null;
-          try {
-            started = await api('oauth/start', {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ returnTo: location.origin }),
-            });
-          } catch { /* surface as error below */ }
-          if (!mounted.current) return;
-          if (!started || !started.ok || !started.value || typeof started.value.authUrl !== 'string') {
-            setSignInState('error');
-            if (tab && !tab.closed) { try { tab.close(); } catch { /* gone */ } }
-            return;
-          }
-          if (tab && !tab.closed) tab.location.replace(started.value.authUrl);
-          else window.open(started.value.authUrl, '_blank', 'noopener');
-          setSignInState('remote');
-          pollForSignedIn();
-          return;
-        }
         // Open the popup synchronously inside the click gesture so browser
         // popup blockers allow it, then navigate it once the URL arrives.
+        // Both branches use the same popup: on a remote device the consent
+        // redirect back to 127.0.0.1 fails there (nothing listens on the
+        // laptop), so the user pastes the code from the popup's address bar
+        // and /oauth/finish completes it — but the consent window itself is
+        // still a popup, not a tab.
         const popup = window.open('about:blank', 'cfb-signin', 'popup=yes,width=520,height=640');
         // Some browsers ignore the size features above; force the geometry
         // (allowed because this window was opened by script) and center it.
@@ -766,6 +745,7 @@ a.cfb-sec-name:hover { text-decoration: underline; }
         } else {
           window.open(result.value.authUrl, '_blank', 'noopener');
         }
+        if (REMOTE_GUI) setSignInState('remote');
         pollForSignedIn();
       }, [loadSettings, refresh, pollForSignedIn]);
 
@@ -787,6 +767,9 @@ a.cfb-sec-name:hover { text-decoration: underline; }
         if (result.ok) {
           setRemoteUrl('');
           setRemoteError(null);
+          const popup = activePopupRef.current;
+          activePopupRef.current = null;
+          if (popup && !popup.closed) { try { popup.close(); } catch { /* gone */ } }
           setSignInState('idle');
           void refresh();
           void loadSettings(true);
