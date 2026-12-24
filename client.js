@@ -631,6 +631,9 @@ a.cfb-sec-name:hover { text-decoration: underline; }
 
       const startSignIn = useCallback(async () => {
         setSignInState('waiting');
+        // Open the popup synchronously inside the click gesture so browser
+        // popup blockers allow it, then navigate it once the URL arrives.
+        const popup = window.open('about:blank', 'cfb-signin', 'popup=yes,width=520,height=640');
         const result = await api('oauth/start', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -639,20 +642,31 @@ a.cfb-sec-name:hover { text-decoration: underline; }
         if (!mounted.current) return;
         if (!result.ok || !result.value || typeof result.value.authUrl !== 'string') {
           setSignInState('error');
+          if (popup && !popup.closed) { try { popup.close(); } catch { /* gone */ } }
           return;
         }
-        window.open(result.value.authUrl, '_blank', 'noopener');
+        if (popup && !popup.closed) {
+          try { popup.location.replace(result.value.authUrl); } catch { /* user navigated */ }
+        } else {
+          window.open(result.value.authUrl, '_blank', 'noopener');
+        }
         const deadline = Date.now() + 15 * 60 * 1000;
+        const closePopup = () => {
+          if (popup && !popup.closed) { try { popup.close(); } catch { /* gone */ } }
+        };
         const poll = async () => {
           if (!mounted.current) return;
           const status = await api('oauth/status');
           if (!mounted.current) return;
           if (status.ok && status.value.signedIn) {
+            clearTimeout(pollTimer.current);
+            closePopup();
             setSignInState('idle');
             await loadSettings();
             return;
           }
           if (Date.now() >= deadline) {
+            closePopup();
             setSignInState('error');
             return;
           }
