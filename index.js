@@ -649,6 +649,7 @@ async function collectDeployments(ctx, clientId) {
   const nowMs = Date.now();
   try {
     // 1. Workers (newest deployments first) and their build records.
+    const workersTask = (async () => {
     let workers = [];
     try {
       const result = await call(`/workers/workers?per_page=${MAX_WORKERS}&order_by=deployed_on&order=desc`);
@@ -704,8 +705,10 @@ async function collectDeployments(ctx, clientId) {
         warnings.push(`Previews for ${worker.name || worker.id}: ${error.message}`);
       }
     });
+    })();
 
     // 2. Pages projects and their deployment records.
+    const pagesTask = (async () => {
     let projects = [];
     try {
       const result = await call(`/pages/projects?per_page=${MAX_PROJECTS}`);
@@ -725,6 +728,10 @@ async function collectDeployments(ctx, clientId) {
         warnings.push(`Pages project ${project.name}: ${error.message}`);
       }
     });
+    })();
+    // Workers and Pages are independent sources: fetch them concurrently so
+    // the list lands when the slower one finishes, not after both in series.
+    await Promise.all([workersTask, pagesTask]);
   } finally {
     clearTimeout(deadlineTimer);
   }

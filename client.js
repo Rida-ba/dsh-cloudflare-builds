@@ -614,13 +614,13 @@ a.cfb-sec-name:hover { text-decoration: underline; }
       const refreshRef = useRef(refresh);
       useEffect(() => { refreshRef.current = refresh; }, [refresh]);
 
-      const loadSettings = useCallback(async () => {
+      const loadSettings = useCallback(async (skipRefresh = false) => {
         setSettings(undefined);
         const result = await api('settings');
         if (!mounted.current) return;
         if (result.ok) {
           setSettings(result.value);
-          if (result.value.configured) void refreshRef.current();
+          if (result.value.configured && !skipRefresh) void refreshRef.current();
         } else {
           setSettings(null);
         }
@@ -674,7 +674,11 @@ a.cfb-sec-name:hover { text-decoration: underline; }
             clearTimeout(pollTimer.current);
             closePopup();
             setSignInState('idle');
-            await loadSettings();
+            // Start the deployments scan immediately instead of waiting for
+            // the settings round-trip; the settings card catches up in
+            // parallel without re-triggering the scan.
+            void refresh();
+            void loadSettings(true);
             return;
           }
           if (Date.now() >= deadline) {
@@ -682,10 +686,10 @@ a.cfb-sec-name:hover { text-decoration: underline; }
             setSignInState('error');
             return;
           }
-          pollTimer.current = setTimeout(() => void poll(), 2000);
+          pollTimer.current = setTimeout(() => void poll(), 1000);
         };
-        pollTimer.current = setTimeout(() => void poll(), 2000);
-      }, [loadSettings]);
+        pollTimer.current = setTimeout(() => void poll(), 1000);
+      }, [loadSettings, refresh]);
 
       const signOut = useCallback(async () => {
         await api('oauth/signout', { method: 'POST' });
