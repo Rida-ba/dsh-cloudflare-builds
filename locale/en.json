@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Cloudflare Builds",
+    "description": "Lists recent Cloudflare Workers builds and Pages deployments — status, branch, commit, message, and duration — fetched live from the Cloudflare API. Opens from a left-sidebar entry, and a compact list appears as a Session panel section. Sign in with Cloudflare OAuth in the browser; tokens never enter the UI.",
+    "detail": "docs/DETAIL.md"
+  }
+}

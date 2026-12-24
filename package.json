@@ -1,0 +1,45 @@
+{
+  "name": "dsh-cloudflare-builds",
+  "version": "1.0.0",
+  "private": false,
+  "type": "module",
+  "description": "Recent Cloudflare Workers builds and Pages deployments in a main-area page opened from the left sidebar. Sign in with Cloudflare OAuth — no API keys.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Rida-ba/dsh-cloudflare-builds.git"
+  },
+  "homepage": "https://github.com/Rida-ba/dsh-cloudflare-builds",
+  "engines": {
+    "dsh": "^0.3.0-rc.3"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md",
+    "locale/*.json",
+    "docs",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-layout"
+      ]
+    }
+  },
+  "license": "MIT"
+}

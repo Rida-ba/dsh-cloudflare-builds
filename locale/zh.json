@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Cloudflare 构建",
+    "description": "列出最近的 Cloudflare Workers 构建与 Pages 部署——状态、分支、提交、信息与耗时——通过 Cloudflare API 实时获取。从左侧边栏入口打开，会话面板中也会以紧凑列表显示。API 令牌与账户 ID 只需在页面中填写一次，存储在本机。",
+    "detail": "docs/DETAIL.md"
+  }
+}

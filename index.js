@@ -1,0 +1,835 @@
+/**
+ * Host half of the Cloudflare Builds bundle.
+ *
+ * The Client half renders a main-area page behind a left-sidebar entry. The
+ * Cloudflare REST API sends no CORS headers, so every Cloudflare request runs
+ * here, behind an authenticated DSH route (the same carrier pattern the
+ * basalt-monitor bundle uses in this profile):
+ *
+ *   GET    /cloudflare-builds/api/settings     -> sign-in state summary (never tokens)
+ *   GET    /cloudflare-builds/api/deployments  -> live merged Worker builds + Pages deployments
+ *   GET    /cloudflare-builds/api/session-workspace?sessionId=… -> whether a
+ *                                                session belongs to the target workspace
+ *   POST   /cloudflare-builds/api/oauth/start  -> begin a browser sign-in (PKCE)
+ *   GET    /cloudflare-builds/api/oauth/status -> sign-in state for polling
+ *   POST   /cloudflare-builds/api/oauth/account -> select the account to list
+ *   POST   /cloudflare-builds/api/oauth/signout -> revoke and forget the grant
+ *
+ * Sign-in is OAuth 2.0 Authorization Code + PKCE against Cloudflare's
+ * dashboard OAuth server (the only flow self-managed third-party clients
+ * get; there is no client secret — public clients use
+ * token_endpoint_auth_method "none"). The host opens a loopback listener on
+ * 127.0.0.1:14567 for the redirect, exchanges the code host-side, and keeps
+ * the refresh token in the DSH credentials store as a GrantRecord. Access
+ * tokens live in memory only and are never returned to the browser. The
+ * client ID is a public identifier, supplied as plugin config
+ * (`clientId`) or CLOUDFLARE_OAUTH_CLIENT_ID; register a public OAuth
+ * client with redirect URI http://127.0.0.1:14567/callback and scopes
+ * workers_builds:read, pages:read, account:read.
+ */
+
+import { createHash, randomBytes } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import z from '@deepseek-ai/schemastery';
+
+export const name = 'dsh-cloudflare-builds';
+export const inject = ['webServer', 'credentials'];
+
+/**
+ * Plugin configuration. `clientId` is a public OAuth client identifier (not
+ * a secret): each Cloudflare account registers its own public OAuth client
+ * and supplies its ID here, or via CLOUDFLARE_OAUTH_CLIENT_ID. Editable in
+ * DSH Settings, or saved from the page through the config editor.
+ */
+export const Config = z.object({
+  clientId: z.string().default(''),
+});
+
+const API_PREFIX = '/cloudflare-builds/api';
+const CF_BASE = 'https://api.cloudflare.com/client/v4';
+// Credential record keys must be exactly two lowercase-hyphenated segments
+// (<scope>/<id>); the scoped package name above is not a valid scope (it
+// carries '@' and '/'), so sanitize it into one. Keep this derivation stable:
+// renaming it would orphan stored grants.
+const RECORD_SCOPE = name.replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
+const RECORD_KEY = `${RECORD_SCOPE}/cloudflare`;
+
+// Scan bounds: "recent" stays a bounded handful of calls per refresh.
+const MAX_WORKERS = 10; // Workers scanned for builds (list ordered by deployed_on desc)
+const MAX_PROJECTS = 10; // Pages projects scanned (the project list caps per_page at 10)
+const PER_SOURCE = 10; // records read per Worker / project
+const MAX_PREVIEWS_PER_WORKER = 5; // per-branch Preview scans per Worker
+const PER_PREVIEW_BUILDS = 3; // build records read per Preview
+const MAX_ROWS = 30; // rows handed to the page after merging
+const CALL_TIMEOUT_MS = 15_000; // per Cloudflare call
+const COLLECT_TIMEOUT_MS = 45_000; // whole-refresh deadline
+const CONCURRENCY = 3;
+
+// ---- small helpers ---------------------------------------------------------
+
+function writeJson(res, status, payload, headOnly) {
+  const body = headOnly ? undefined : JSON.stringify(payload);
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    ...(body !== undefined ? { 'content-length': Buffer.byteLength(body) } : {}),
+  });
+  res.end(body);
+}
+
+/** Cloudflare API failure carrying the HTTP status and API error code. */
+class CloudflareError extends Error {
+  constructor(status, code, message) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+/** Whether a failure means the configured token cannot work at all. */
+function isFatalCloudflareError(error) {
+  return error instanceof CloudflareError
+    && (error.status === 401 || error.status === 403 || error.code === 10000 || error.code === 10001 || error.code === 10023);
+}
+
+/**
+ * Parse a Cloudflare timestamp. The API emits microseconds and sometimes no
+ * zone suffix (e.g. Pages `latest_stage.ended_on`); normalize to millisecond
+ * UTC so Date.parse is unambiguous.
+ * @returns epoch milliseconds, or NaN when unparseable.
+ */
+function parseCloudflareTime(value) {
+  if (typeof value !== 'string') return NaN;
+  let text = value.trim();
+  if (text === '') return NaN;
+  text = text.replace(/(\.\d{3})\d+(Z?)$/, '$1$2');
+  if (!/(?:Z|z|[+-]\d{2}:?\d{2})$/.test(text)) text += 'Z';
+  const ms = Date.parse(text.replace(' ', 'T'));
+  return Number.isFinite(ms) ? ms : NaN;
+}
+
+function isoOrNaN(ms) {
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+/** Run `worker` over `items` with at most `limit` promises in flight. */
+async function mapPool(items, limit, worker) {
+  let index = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (index < items.length) {
+      const current = index;
+      index += 1;
+      await worker(items[current], current);
+    }
+  });
+  await Promise.all(runners);
+}
+
+// ---- OAuth sign-in (Authorization Code + PKCE) ----------------------------
+//
+// Host-only. The PKCE verifier and the state nonce live in memory for the
+// duration of one sign-in attempt; the refresh token is stored in the DSH
+// credentials store as a GrantRecord and never crosses to the browser. The
+// access token is cached in memory and refreshed on demand.
+
+const OAUTH_AUTH_URL = 'https://dash.cloudflare.com/oauth2/auth';
+const OAUTH_TOKEN_URL = 'https://dash.cloudflare.com/oauth2/token';
+const OAUTH_REVOKE_URL = 'https://dash.cloudflare.com/oauth2/revoke';
+const OAUTH_SCOPES = ['workers_builds:read', 'pages:read', 'account:read'];
+const OAUTH_CALLBACK_PORT = 14567;
+const OAUTH_CALLBACK_URI = `http://127.0.0.1:${OAUTH_CALLBACK_PORT}/callback`;
+const OAUTH_PENDING_TTL_MS = 10 * 60 * 1000;
+
+function resolveClientId(config) {
+  const fromConfig = config && typeof config.clientId === 'string' ? config.clientId.trim() : '';
+  if (fromConfig !== '') return fromConfig;
+  const fromEnv = typeof process.env.CLOUDFLARE_OAUTH_CLIENT_ID === 'string'
+    ? process.env.CLOUDFLARE_OAUTH_CLIENT_ID.trim() : '';
+  return fromEnv;
+}
+
+function base64url(bytes) {
+  return Buffer.from(bytes).toString('base64url');
+}
+
+function pkceChallenge(verifier) {
+  return base64url(createHash('sha256').update(verifier).digest());
+}
+
+function buildAuthUrl(clientId, state, challenge) {
+  const params = new URLSearchParams({
+    response_type: 'code',
+    client_id: clientId,
+    redirect_uri: OAUTH_CALLBACK_URI,
+    scope: OAUTH_SCOPES.join(' '),
+    state,
+    code_challenge: challenge,
+    code_challenge_method: 'S256',
+  });
+  return `${OAUTH_AUTH_URL}?${params.toString()}`;
+}
+
+/** Read the stored grant, or undefined. Never exposes the payload elsewhere. */
+async function readGrant(ctx) {
+  try {
+    const record = await ctx.credentials.readRecord(RECORD_KEY);
+    if (record && record.kind === 'grant' && record.payload && typeof record.payload === 'object'
+      && typeof record.payload.refreshToken === 'string' && record.payload.refreshToken !== '') {
+      return record.payload;
+    }
+  } catch {
+    // A broken store read is treated as signed out; refresh paths re-check.
+  }
+  return undefined;
+}
+
+async function storeGrant(ctx, payload) {
+  await ctx.credentials.modifyRecord(RECORD_KEY, () => ({ kind: 'grant', payload }));
+}
+
+/** One form-encoded POST to Cloudflare's token/revoke endpoints. */
+async function oauthPost(url, fields) {
+  let response;
+  try {
+    response = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+      body: new URLSearchParams(fields).toString(),
+      signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw new CloudflareError(0, 0, `Network error reaching Cloudflare OAuth: ${error && error.message ? error.message : String(error)}`);
+  }
+  let json = null;
+  try { json = await response.json(); } catch { json = null; }
+  if (!response.ok || json === null || typeof json !== 'object') {
+    const message = json && typeof json.error_description === 'string' && json.error_description !== ''
+      ? json.error_description
+      : `Cloudflare OAuth returned HTTP ${response.status}.`;
+    throw new CloudflareError(response.status, 0, message);
+  }
+  return json;
+}
+
+async function exchangeCode(clientId, code, verifier) {
+  const json = await oauthPost(OAUTH_TOKEN_URL, {
+    grant_type: 'authorization_code',
+    code,
+    redirect_uri: OAUTH_CALLBACK_URI,
+    client_id: clientId,
+    code_verifier: verifier,
+  });
+  if (typeof json.access_token !== 'string' || json.access_token === '') {
+    throw new CloudflareError(502, 0, 'Cloudflare OAuth did not return an access token.');
+  }
+  if (typeof json.refresh_token !== 'string' || json.refresh_token === '') {
+    throw new CloudflareError(502, 0, 'Cloudflare OAuth did not return a refresh token (offline_access may be missing).');
+  }
+  return json;
+}
+
+async function refreshAccessToken(clientId, refreshToken) {
+  const json = await oauthPost(OAUTH_TOKEN_URL, {
+    grant_type: 'refresh_token',
+    refresh_token: refreshToken,
+    client_id: clientId,
+  });
+  if (typeof json.access_token !== 'string' || json.access_token === '') {
+    throw new CloudflareError(502, 0, 'Cloudflare OAuth did not return an access token.');
+  }
+  return json;
+}
+
+/** In-memory access-token cache; cleared when the plugin unloads. */
+let accessTokenCache = null;
+
+async function getAccessToken(ctx, clientId) {
+  if (accessTokenCache && accessTokenCache.clientId === clientId && Date.now() < accessTokenCache.expiresAt - 60_000) {
+    return accessTokenCache.token;
+  }
+  const grant = await readGrant(ctx);
+  if (!grant) {
+    const error = new CloudflareError(409, 0, 'Cloudflare access is not signed in yet.');
+    error.code = 'not-configured';
+    throw error;
+  }
+  let json;
+  try {
+    json = await refreshAccessToken(clientId, grant.refreshToken);
+  } catch (error) {
+    if (error instanceof CloudflareError && error.status >= 400 && error.status < 500) {
+      // The grant is dead (revoked / expired). Forget it so the UI shows the
+      // sign-in card again instead of a permanent error.
+      try { await ctx.credentials.deleteRecord(RECORD_KEY); } catch { /* best effort */ }
+      accessTokenCache = null;
+    }
+    throw error;
+  }
+  if (typeof json.refresh_token === 'string' && json.refresh_token !== '' && json.refresh_token !== grant.refreshToken) {
+    await storeGrant(ctx, { ...grant, refreshToken: json.refreshToken });
+  }
+  const expiresIn = typeof json.expires_in === 'number' && json.expires_in > 0 ? json.expires_in : 3600;
+  accessTokenCache = { clientId, token: json.access_token, expiresAt: Date.now() + expiresIn * 1000 };
+  return json.access_token;
+}
+
+async function listAccounts(accessToken, signal) {
+  const result = await cfRequest(accessToken, '/user/accounts', signal);
+  if (!Array.isArray(result)) return [];
+  return result
+    .filter((account) => account && typeof account.id === 'string' && account.id !== '')
+    .map((account) => ({ id: account.id, name: typeof account.name === 'string' ? account.name : account.id }));
+}
+
+/**
+ * Pending sign-in attempt: one at a time, host-side only. The loopback
+ * server serves only the callback; the verifier never leaves this process.
+ */
+let pendingSignIn = null;
+
+function closePendingSignIn() {
+  if (!pendingSignIn) return;
+  const pending = pendingSignIn;
+  pendingSignIn = null;
+  clearTimeout(pending.timer);
+  try { pending.server.close(); } catch { /* already closed */ }
+}
+
+async function startSignIn(ctx, clientId) {
+  if (pendingSignIn) return { authUrl: pendingSignIn.authUrl, expiresAt: pendingSignIn.expiresAt };
+  const verifier = base64url(randomBytes(32));
+  const state = base64url(randomBytes(32));
+  const authUrl = buildAuthUrl(clientId, state, pkceChallenge(verifier));
+  const server = createServer((req, res) => {
+    void handleOAuthCallback(req, res, ctx, clientId, state, verifier);
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(OAUTH_CALLBACK_PORT, '127.0.0.1', resolve);
+  });
+  const expiresAt = Date.now() + OAUTH_PENDING_TTL_MS;
+  const timer = setTimeout(() => {
+    if (pendingSignIn && pendingSignIn.expiresAt === expiresAt) closePendingSignIn();
+  }, OAUTH_PENDING_TTL_MS);
+  timer.unref?.();
+  pendingSignIn = { authUrl, expiresAt, server, timer };
+  return { authUrl, expiresAt };
+}
+
+function oauthCallbackPage(ok, message) {
+  const title = ok ? 'Signed in' : 'Sign-in failed';
+  return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head>`
+    + `<body style="font-family:sans-serif;padding:2rem"><h1>${title}</h1><p>${message}</p>`
+    + `<p>You can close this tab and return to DSH.</p></body></html>`;
+}
+
+async function handleOAuthCallback(req, res, ctx, clientId, expectedState, verifier) {
+  const url = new URL(req.url ?? '/', `http://127.0.0.1:${OAUTH_CALLBACK_PORT}`);
+  if (url.pathname !== '/callback') {
+    res.writeHead(404, { 'content-type': 'text/plain' });
+    res.end('not found');
+    return;
+  }
+  const state = url.searchParams.get('state') ?? '';
+  const code = url.searchParams.get('code') ?? '';
+  const oauthError = url.searchParams.get('error') ?? '';
+  if (state !== expectedState || code === '' || oauthError !== '') {
+    closePendingSignIn();
+    res.writeHead(400, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(oauthCallbackPage(false, 'The sign-in attempt did not match. Please try again from DSH.'));
+    return;
+  }
+  try {
+    const tokens = await exchangeCode(clientId, code, verifier);
+    await storeGrant(ctx, { refreshToken: tokens.refresh_token });
+    accessTokenCache = null;
+  } catch (error) {
+    closePendingSignIn();
+    res.writeHead(502, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(oauthCallbackPage(false, `Cloudflare rejected the sign-in: ${error && error.message ? error.message : 'unknown error'}`));
+    return;
+  }
+  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+  res.end(oauthCallbackPage(true, 'Your Cloudflare account is connected.'));
+  closePendingSignIn();
+}
+
+/** Sign-in state for the UI: booleans and account ids only, never tokens. */
+async function oauthStatus(ctx, clientId) {
+  const grant = await readGrant(ctx);
+  const base = { signedIn: Boolean(grant), accountId: grant && typeof grant.accountId === 'string' ? grant.accountId : null, accounts: [], clientIdConfigured: clientId !== '' };
+  if (!grant || clientId === '') return base;
+  try {
+    const token = await getAccessToken(ctx, clientId);
+    const accounts = await listAccounts(token, AbortSignal.timeout(CALL_TIMEOUT_MS));
+    base.accounts = accounts;
+    if (base.accountId === null && accounts.length > 0) base.accountId = accounts[0].id;
+  } catch {
+    // Status stays signed-in; deployments will surface the real error.
+  }
+  return base;
+}
+
+// ---- Cloudflare reads ------------------------------------------------------
+
+/**
+ * One authenticated Cloudflare API GET, unwrapping the v4 envelope.
+ * @param signal - combined deadline/abort signal for the call.
+ * @returns the envelope's `result` value.
+ */
+async function cfRequest(token, path, signal) {
+  let response;
+  try {
+    response = await fetch(CF_BASE + path, {
+      headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
+      signal,
+    });
+  } catch (error) {
+    if (error && error.name === 'AbortError') {
+      throw new CloudflareError(0, 0, 'The request to the Cloudflare API timed out.');
+    }
+    const cause = error && error.cause;
+    const causeDetail = cause && (cause.code || cause.message)
+      ? ` [${cause.code || 'error'}: ${cause.message || cause.code}]`
+      : '';
+    throw new CloudflareError(0, 0, `Network error reaching the Cloudflare API: ${error && error.message ? error.message : String(error)}${causeDetail}`);
+  }
+  let json = null;
+  try {
+    json = await response.json();
+  } catch {
+    json = null;
+  }
+  if (!response.ok || json === null || json.success !== true) {
+    const first = json && Array.isArray(json.errors) && json.errors.length > 0 ? json.errors[0] : null;
+    const code = first && typeof first.code === 'number' ? first.code : 0;
+    const message = first && typeof first.message === 'string' && first.message !== ''
+      ? first.message
+      : `The Cloudflare API returned HTTP ${response.status}.`;
+    throw new CloudflareError(response.status, code, message);
+  }
+  return json.result;
+}
+
+/**
+ * The stable per-branch Preview URL Cloudflare assigns to a Worker's branch
+ * builds: `<branch>-<worker>.<subdomain>.workers.dev`, where everything from
+ * the dash after the branch name comes from the worker's
+ * `subdomain.preview_url_suffix` (e.g. `-crypto-tracker.r-baoudene.workers.dev`).
+ * Branch names carry characters hostnames cannot hold (`/` in `feat/x`), so
+ * runs of invalid characters collapse to single dashes. When
+ * `<branch>-<worker>` would exceed the 63-character DNS label limit,
+ * Cloudflare substitutes a generated hash we cannot reproduce, so we return
+ * null instead of guessing a dead URL.
+ */
+function workerPreviewUrl(previewSuffix, branch, workerName) {
+  if (typeof previewSuffix !== 'string' || previewSuffix === '') return null;
+  if (typeof branch !== 'string' || branch === '') return null;
+  if (typeof workerName !== 'string' || workerName === '') return null;
+  const slug = branch.replace(/[^A-Za-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
+  if (slug === '') return null;
+  if (slug.length + workerName.length > 63) return null;
+  return `https://${slug}${previewSuffix}`;
+}
+
+/** Map one Worker build record to a display row. */
+function normalizeWorkerBuild(workerName, build, nowMs, env = 'production', url = null) {
+  const meta = build && build.build_trigger_metadata && typeof build.build_trigger_metadata === 'object'
+    ? build.build_trigger_metadata
+    : null;
+  const status = typeof build.status === 'string' ? build.status : '';
+  const outcome = typeof build.build_outcome === 'string' ? build.build_outcome : '';
+  const createdMs = parseCloudflareTime(build.created_on);
+  let state = 'in_progress';
+  if (outcome === 'success') state = 'ready';
+  else if (outcome === 'fail' || outcome === 'cancelled' || outcome === 'terminated') state = 'failed';
+  else if (outcome === 'skipped') state = 'skipped';
+  else if (status === 'stopped') state = 'failed';
+  const ongoing = state === 'in_progress';
+  const stoppedMs = parseCloudflareTime(build.stopped_on);
+  let durationMs = null;
+  if (!ongoing && Number.isFinite(stoppedMs) && Number.isFinite(createdMs)) {
+    durationMs = Math.max(0, stoppedMs - createdMs);
+  } else if (ongoing && Number.isFinite(createdMs)) {
+    durationMs = Math.max(0, nowMs - createdMs);
+  }
+  return {
+    id: typeof build.build_uuid === 'string' ? build.build_uuid : `worker:${workerName}:${String(build.created_on ?? '')}`,
+    kind: 'worker',
+    env,
+    name: workerName,
+    status: state,
+    ongoing,
+    branch: meta && typeof meta.branch === 'string' ? meta.branch : null,
+    commit: meta && typeof meta.commit_hash === 'string' ? meta.commit_hash : null,
+    message: meta && typeof meta.commit_message === 'string' ? meta.commit_message : null,
+    createdOn: isoOrNaN(createdMs),
+    durationMs,
+    url,
+  };
+}
+
+/** Map one Pages deployment record to a display row. */
+function normalizePagesDeployment(deployment, nowMs) {
+  const meta = deployment.deployment_trigger && deployment.deployment_trigger.metadata
+    && typeof deployment.deployment_trigger.metadata === 'object'
+    ? deployment.deployment_trigger.metadata
+    : null;
+  const stage = deployment.latest_stage && typeof deployment.latest_stage === 'object' ? deployment.latest_stage : null;
+  const stageStatus = stage && typeof stage.status === 'string' ? stage.status : '';
+  let state;
+  if (deployment.is_skipped === true) state = 'skipped';
+  else if (stageStatus === 'success') state = 'ready';
+  else if (stageStatus === 'failure' || stageStatus === 'canceled') state = 'failed';
+  else state = 'in_progress'; // active, idle, or an unfinished stage
+  const ongoing = state === 'in_progress';
+  const createdMs = parseCloudflareTime(deployment.created_on);
+  const endedMs = parseCloudflareTime(stage ? stage.ended_on : null);
+  let durationMs = null;
+  if (!ongoing && Number.isFinite(endedMs) && Number.isFinite(createdMs)) {
+    durationMs = Math.max(0, endedMs - createdMs);
+  } else if (ongoing && Number.isFinite(createdMs)) {
+    durationMs = Math.max(0, nowMs - createdMs);
+  }
+  return {
+    id: typeof deployment.id === 'string' ? deployment.id : `pages:${String(deployment.project_name ?? '')}:${String(deployment.short_id ?? deployment.created_on ?? '')}`,
+    kind: 'pages',
+    env: typeof deployment.environment === 'string' ? deployment.environment : null,
+    name: typeof deployment.project_name === 'string' && deployment.project_name !== ''
+      ? deployment.project_name
+      : '(project)',
+    status: state,
+    ongoing,
+    branch: meta && typeof meta.branch === 'string' ? meta.branch : null,
+    commit: meta && typeof meta.commit_hash === 'string' ? meta.commit_hash : null,
+    message: meta && typeof meta.commit_message === 'string' ? meta.commit_message : null,
+    createdOn: isoOrNaN(createdMs),
+    durationMs,
+    url: typeof deployment.url === 'string' && deployment.url !== '' ? deployment.url : null,
+  };
+}
+
+/**
+ * Fetch the merged recent-deployment list: Worker builds and Pages
+ * deployments, newest first, within the scan bounds.
+ * @returns `{ ok, value }` or `{ ok: false, status, error }`.
+ */
+async function collectDeployments(ctx, clientId) {
+  const grant = await readGrant(ctx);
+  if (!grant || clientId === '') {
+    return { ok: false, status: 409, error: { code: 'not-configured', message: 'Cloudflare access is not signed in yet.' } };
+  }
+  let accessToken;
+  let accountId = typeof grant.accountId === 'string' ? grant.accountId : null;
+  try {
+    accessToken = await getAccessToken(ctx, clientId);
+    if (accountId === null) {
+      const accounts = await listAccounts(accessToken, AbortSignal.timeout(CALL_TIMEOUT_MS));
+      if (accounts.length === 0) {
+        return { ok: false, status: 409, error: { code: 'not-configured', message: 'No Cloudflare account is available for this sign-in.' } };
+      }
+      accountId = accounts[0].id;
+    }
+  } catch (error) {
+    if (error && error.code === 'not-configured') {
+      return { ok: false, status: 409, error: { code: 'not-configured', message: 'Cloudflare access is not signed in yet.' } };
+    }
+    throw error;
+  }
+  const deadline = new AbortController();
+  const deadlineTimer = setTimeout(() => deadline.abort(), COLLECT_TIMEOUT_MS);
+  const accountPath = (suffix) => `/accounts/${encodeURIComponent(accountId)}${suffix}`;
+  const call = (suffix) => cfRequest(accessToken, accountPath(suffix), AbortSignal.any([deadline.signal, AbortSignal.timeout(CALL_TIMEOUT_MS)]));
+  const warnings = [];
+  const rows = [];
+  const nowMs = Date.now();
+  try {
+    // 1. Workers (newest deployments first) and their build records.
+    let workers = [];
+    try {
+      const result = await call(`/workers/workers?per_page=${MAX_WORKERS}&order_by=deployed_on&order=desc`);
+      workers = Array.isArray(result) ? result.filter((w) => w && typeof w.id === 'string').slice(0, MAX_WORKERS) : [];
+    } catch (error) {
+      if (isFatalCloudflareError(error)) throw error;
+      warnings.push(`Worker list: ${error.message}`);
+    }
+    await mapPool(workers, CONCURRENCY, async (worker) => {
+      const workerLabel = worker.name || worker.id;
+      // Live URLs: production rows point at the worker's workers.dev URL;
+      // preview rows get the branch's Preview alias built from the suffix.
+      const subdomain = worker.subdomain && typeof worker.subdomain === 'object' ? worker.subdomain : null;
+      const productionUrl = subdomain && subdomain.enabled === true && typeof subdomain.url === 'string' && subdomain.url !== ''
+        ? subdomain.url
+        : null;
+      const previewSuffix = subdomain && subdomain.enabled === true && subdomain.previews_enabled !== false
+        && typeof subdomain.preview_url_suffix === 'string' && subdomain.preview_url_suffix !== ''
+        ? subdomain.preview_url_suffix
+        : null;
+      try {
+        const builds = await call(`/builds/workers/${encodeURIComponent(worker.id)}/builds?per_page=${PER_SOURCE}`);
+        if (Array.isArray(builds)) {
+          for (const build of builds) rows.push(normalizeWorkerBuild(workerLabel, build, nowMs, 'production', productionUrl));
+        }
+      } catch (error) {
+        if (isFatalCloudflareError(error)) throw error;
+        warnings.push(`Worker ${worker.name || worker.id}: ${error.message}`);
+      }
+      // Per-branch builds live under the Previews resource, not the build list.
+      try {
+        const previews = await call(`/builds/workers/${encodeURIComponent(worker.id)}/previews?per_page=${MAX_PREVIEWS_PER_WORKER}`);
+        const previewList = (Array.isArray(previews) ? previews : []).slice(0, MAX_PREVIEWS_PER_WORKER);
+        await mapPool(previewList, CONCURRENCY, async (preview) => {
+          if (!preview || typeof preview.preview_id !== 'string') return;
+          try {
+            const builds = await call(`/builds/workers/${encodeURIComponent(worker.id)}/previews/${encodeURIComponent(preview.preview_id)}/builds?per_page=${PER_PREVIEW_BUILDS}`);
+            if (Array.isArray(builds)) {
+              for (const build of builds) {
+                const row = normalizeWorkerBuild(workerLabel, build, nowMs, 'preview');
+                if (row.branch === null && typeof preview.branch === 'string') row.branch = preview.branch;
+                row.url = workerPreviewUrl(previewSuffix, row.branch, workerLabel);
+                rows.push(row);
+              }
+            }
+          } catch (error) {
+            if (isFatalCloudflareError(error)) throw error;
+            warnings.push(`Preview builds ${worker.name || worker.id} (${preview.branch || preview.preview_id}): ${error.message}`);
+          }
+        });
+      } catch (error) {
+        if (isFatalCloudflareError(error)) throw error;
+        warnings.push(`Previews for ${worker.name || worker.id}: ${error.message}`);
+      }
+    });
+
+    // 2. Pages projects and their deployment records.
+    let projects = [];
+    try {
+      const result = await call(`/pages/projects?per_page=${MAX_PROJECTS}`);
+      projects = Array.isArray(result) ? result.filter((p) => p && typeof p.name === 'string').slice(0, MAX_PROJECTS) : [];
+    } catch (error) {
+      if (isFatalCloudflareError(error)) throw error;
+      warnings.push(`Pages project list: ${error.message}`);
+    }
+    await mapPool(projects, CONCURRENCY, async (project) => {
+      try {
+        const deployments = await call(`/pages/projects/${encodeURIComponent(project.name)}/deployments?per_page=${PER_SOURCE}`);
+        if (Array.isArray(deployments)) {
+          for (const deployment of deployments) rows.push(normalizePagesDeployment(deployment, nowMs));
+        }
+      } catch (error) {
+        if (isFatalCloudflareError(error)) throw error;
+        warnings.push(`Pages project ${project.name}: ${error.message}`);
+      }
+    });
+  } finally {
+    clearTimeout(deadlineTimer);
+  }
+  rows.sort((a, b) => {
+    const at = a.createdOn === null ? 0 : Date.parse(a.createdOn);
+    const bt = b.createdOn === null ? 0 : Date.parse(b.createdOn);
+    return bt - at;
+  });
+  return {
+    ok: true,
+    value: {
+      fetchedAt: new Date(nowMs).toISOString(),
+      deployments: rows.slice(0, MAX_ROWS),
+      warnings,
+    },
+  };
+}
+
+// ---- session workspace gate ------------------------------------------------
+
+// The Session-panel section lists builds of one project, so it only appears in
+// sessions whose workspace is that project's own repo. The full page behind
+// the sidebar entry stays available in every workspace.
+const TARGET_WORKSPACE_PATH = '/Users/ridabaoudene/Sites/crypto-tracker';
+
+/**
+ * True when `sessionId` is listed under the target workspace in the DSH
+ * workspace registry ($DSH_HOME/storages/workspace.json). Registry read
+ * errors surface as route failures; the client hides the section on any
+ * failure (fail closed), so a missing file can never error inside the panel.
+ */
+async function sessionInTargetWorkspace(sessionId) {
+  const base = process.env.DSH_HOME && process.env.DSH_HOME !== ''
+    ? process.env.DSH_HOME
+    : join(homedir(), '.dsh');
+  const doc = JSON.parse(await readFile(join(base, 'storages', 'workspace.json'), 'utf8'));
+  const workspaces = doc && doc.tables && doc.tables.workspaces;
+  if (!workspaces || typeof workspaces !== 'object') return false;
+  for (const id of Object.keys(workspaces)) {
+    const workspace = workspaces[id];
+    if (!workspace || typeof workspace !== 'object' || workspace.path !== TARGET_WORKSPACE_PATH) continue;
+    const sessionIds = Array.isArray(workspace.sessionIds) ? workspace.sessionIds : [];
+    if (sessionIds.includes(sessionId)) return true;
+  }
+  return false;
+}
+
+// ---- route -----------------------------------------------------------------
+
+async function handleRequest(req, res, peer, ctx, clientId) {
+  // The carrier admits the request; fail closed when no Peer arrives.
+  if (!peer) {
+    writeJson(res, 503, { ok: false, error: { code: 'forbidden', message: 'forbidden' } });
+    return;
+  }
+  const url = new URL(req.url ?? '/', 'http://dsh.internal');
+  const sub = url.pathname.slice(API_PREFIX.length);
+  const method = req.method ?? 'GET';
+  const headOnly = method === 'HEAD';
+  try {
+    if (sub === '' || sub === '/settings') {
+      if (method === 'GET' || headOnly) {
+        const status = await oauthStatus(ctx, clientId);
+        writeJson(res, 200, { ok: true, value: { configured: status.signedIn, signedIn: status.signedIn, accountId: status.accountId, accounts: status.accounts, clientIdConfigured: status.clientIdConfigured, source: 'oauth' } }, headOnly);
+        return;
+      }
+      writeJson(res, 405, { ok: false, error: { code: 'method-error', message: 'method not allowed' } });
+      return;
+    }
+    if (sub === '/oauth/client-id') {
+      if (method !== 'POST') {
+        writeJson(res, 405, { ok: false, error: { code: 'method-error', message: 'method not allowed' } });
+        return;
+      }
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      let parsed = null;
+      try { parsed = JSON.parse(body); } catch { parsed = null; }
+      const clientId = parsed && typeof parsed.clientId === 'string' ? parsed.clientId.trim() : '';
+      if (clientId === '') {
+        writeJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'clientId is required' } });
+        return;
+      }
+      const editor = typeof ctx.get === 'function' ? ctx.get('configEditor') : undefined;
+      const entry = ctx.fiber && ctx.fiber.entry;
+      if (!editor || !entry) {
+        writeJson(res, 503, { ok: false, error: { code: 'config-unavailable', message: 'The config editor is not available in this profile.' } });
+        return;
+      }
+      await editor.edit(entry, (current) => ({ ...current, clientId }));
+      writeJson(res, 200, { ok: true, value: { saved: true } });
+      return;
+    }
+    if (sub === '/oauth/start') {
+      if (method !== 'POST') {
+        writeJson(res, 405, { ok: false, error: { code: 'method-error', message: 'method not allowed' } });
+        return;
+      }
+      if (clientId === '') {
+        writeJson(res, 409, { ok: false, error: { code: 'client-not-configured', message: 'No Cloudflare OAuth client ID is configured.' } });
+        return;
+      }
+      const started = await startSignIn(ctx, clientId);
+      writeJson(res, 200, { ok: true, value: started });
+      return;
+    }
+    if (sub === '/oauth/status') {
+      if (method !== 'GET' && !headOnly) {
+        writeJson(res, 405, { ok: false, error: { code: 'method-error', message: 'method not allowed' } });
+        return;
+      }
+      const status = await oauthStatus(ctx, clientId);
+      writeJson(res, 200, { ok: true, value: { ...status, pending: Boolean(pendingSignIn) } }, headOnly);
+      return;
+    }
+    if (sub === '/oauth/account') {
+      if (method !== 'POST') {
+        writeJson(res, 405, { ok: false, error: { code: 'method-error', message: 'method not allowed' } });
+        return;
+      }
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      let parsed = null;
+      try { parsed = JSON.parse(body); } catch { parsed = null; }
+      const accountId = parsed && typeof parsed.accountId === 'string' ? parsed.accountId : '';
+      if (accountId === '') {
+        writeJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'accountId is required' } });
+        return;
+      }
+      const accessToken = await getAccessToken(ctx, clientId);
+      const accounts = await listAccounts(accessToken, AbortSignal.timeout(CALL_TIMEOUT_MS));
+      if (!accounts.some((account) => account.id === accountId)) {
+        writeJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'accountId is not available for this sign-in' } });
+        return;
+      }
+      const grant = await readGrant(ctx);
+      if (grant) await storeGrant(ctx, { ...grant, accountId });
+      writeJson(res, 200, { ok: true, value: { accountId } });
+      return;
+    }
+    if (sub === '/oauth/signout') {
+      if (method !== 'POST') {
+        writeJson(res, 405, { ok: false, error: { code: 'method-error', message: 'method not allowed' } });
+        return;
+      }
+      const grant = await readGrant(ctx);
+      if (grant) {
+        try {
+          await oauthPost(OAUTH_REVOKE_URL, { token: grant.refreshToken, client_id: clientId });
+        } catch { /* best effort: the local record is removed regardless */ }
+      }
+      closePendingSignIn();
+      accessTokenCache = null;
+      try { await ctx.credentials.deleteRecord(RECORD_KEY); } catch { /* already gone */ }
+      writeJson(res, 200, { ok: true, value: { signedIn: false } });
+      return;
+    }
+    if (sub === '/deployments') {
+      if (method !== 'GET' && !headOnly) {
+        writeJson(res, 405, { ok: false, error: { code: 'method-error', message: 'method not allowed' } });
+        return;
+      }
+      const result = await collectDeployments(ctx, clientId);
+      writeJson(res, result.ok ? 200 : result.status, result, headOnly);
+      return;
+    }
+    if (sub === '/session-workspace') {
+      if (method !== 'GET' && !headOnly) {
+        writeJson(res, 405, { ok: false, error: { code: 'method-error', message: 'method not allowed' } });
+        return;
+      }
+      const sessionId = url.searchParams.get('sessionId') ?? '';
+      if (sessionId === '') {
+        writeJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'sessionId is required' } });
+        return;
+      }
+      const inWorkspace = await sessionInTargetWorkspace(sessionId);
+      writeJson(res, 200, { ok: true, value: { inWorkspace } }, headOnly);
+      return;
+    }
+    writeJson(res, 404, { ok: false, error: { code: 'not-found', message: 'unknown cloudflare-builds route' } });
+  } catch (error) {
+    const status = error && typeof error.status === 'number' && error.status >= 400 && error.status < 600
+      ? error.status
+      : 500;
+    const message = error && error.message ? error.message : 'Unexpected error.';
+    ctx.logger?.warn?.(`cloudflare-builds: request failed (${status}): ${message}`);
+    writeJson(res, status, {
+      ok: false,
+      error: {
+        code: error && typeof error.code === 'number' ? String(error.code) : 'error',
+        message,
+      },
+    });
+  }
+}
+
+export function apply(ctx, config) {
+  const clientId = resolveClientId(config);
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'prefix',
+    path: API_PREFIX,
+    // Session-auth fence: the carrier applies Host/Origin checks and
+    // credential verification and passes the admitted Peer to the handler,
+    // which fails closed when no Peer arrives.
+    auth: 'required',
+    handler: (req, res, peer) => handleRequest(req, res, peer, ctx, clientId),
+  }), 'cloudflare-builds: api route');
+}

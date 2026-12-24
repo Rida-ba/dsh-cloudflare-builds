@@ -1,0 +1,17 @@
+# dsh-cloudflare-builds bundle layer.
+#
+# `dsh plugin --profile desktop add link:<path>` appends this package to
+# dsh.profile.bundles; boot then merges this insert row. Each Cloudflare
+# account registers its own public OAuth client and supplies its client ID
+# (a public identifier, not a secret) here, in DSH Settings, or from the
+# plugin's setup card:
+#
+#   - id: 'dsh-cloudflare-builds:main'
+#     name: 'dsh-cloudflare-builds'
+#     config:
+#       clientId: "<your OAuth client ID>"
+- insert:
+    - id: 'dsh-cloudflare-builds:main'
+      name: 'dsh-cloudflare-builds'
+      config:
+        clientId: ''
