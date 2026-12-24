@@ -22,8 +22,9 @@ client under their own account. The plugin's setup card walks through it:
 
 1. Open **Manage Account → OAuth clients** in the Cloudflare dashboard
    (needs Super Administrator, Administrator, or OAuth Client Write).
-2. Create a **public** OAuth client: Response Type **Code**, token
-   authentication method **None (PKCE)**, PKCE enabled, redirect URI
+2. Create a **public** OAuth client: Response Type **Code**, Grant type
+   **Authorization Code**, token authentication method **None (PKCE)**,
+   PKCE enabled, redirect URI
    `http://127.0.0.1:14567/callback`, scopes
    `workers_builds:read`, `pages:read`, `account:read`.
 3. Copy the **client ID** from the client details page and paste it into
