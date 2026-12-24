@@ -141,7 +141,7 @@ async function mapPool(items, limit, worker) {
 const OAUTH_AUTH_URL = 'https://dash.cloudflare.com/oauth2/auth';
 const OAUTH_TOKEN_URL = 'https://dash.cloudflare.com/oauth2/token';
 const OAUTH_REVOKE_URL = 'https://dash.cloudflare.com/oauth2/revoke';
-const OAUTH_SCOPES = ['workers-ci.read', 'page.read', 'workers-scripts.metadata_read', 'account-settings.read'];
+const OAUTH_SCOPES = ['workers-ci.read', 'page.read', 'workers-scripts.metadata_read', 'account-settings.read', 'offline_access'];
 const OAUTH_CALLBACK_PORT = 14567;
 const OAUTH_CALLBACK_URI = `http://127.0.0.1:${OAUTH_CALLBACK_PORT}/callback`;
 const OAUTH_PENDING_TTL_MS = 15 * 60 * 1000;
@@ -366,16 +366,22 @@ async function handleOAuthCallback(req, res, ctx, clientId, expectedState, verif
     return;
   }
   if (state !== expectedState || code === '' || oauthError !== '') {
-    closePendingSignIn('callback');    res.writeHead(400, { 'content-type': 'text/html; charset=utf-8' });
+    signinLog(`callback rejected stateMatch=${state === expectedState} hasCode=${code !== ''} oauthError=${oauthError}`);
+    closePendingSignIn('callback');
+    res.writeHead(400, { 'content-type': 'text/html; charset=utf-8' });
     res.end(oauthCallbackPage(false, 'The sign-in attempt did not match. Please try again from DSH.'));
     return;
   }
   try {
     const tokens = await exchangeCode(clientId, code, verifier);
+    signinLog(`exchange ok hasRefresh=${typeof tokens.refresh_token === 'string' && tokens.refresh_token !== ''} hasAccess=${typeof tokens.access_token === 'string'}`);
     await storeGrant(ctx, { refreshToken: tokens.refresh_token });
+    signinLog('grant stored');
     accessTokenCache = null;
   } catch (error) {
-    closePendingSignIn('callback');    res.writeHead(502, { 'content-type': 'text/html; charset=utf-8' });
+    signinLog(`exchange failed ${error && error.message ? error.message : error}`);
+    closePendingSignIn('callback');
+    res.writeHead(502, { 'content-type': 'text/html; charset=utf-8' });
     res.end(oauthCallbackPage(false, `Cloudflare rejected the sign-in: ${error && error.message ? error.message : 'unknown error'}`));
     return;
   }
