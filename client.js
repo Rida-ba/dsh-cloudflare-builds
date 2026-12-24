@@ -34,6 +34,10 @@ window.__ModuleLoader__.load({
     const PANEL_ID = 'dsh-cloudflare-builds';
     const NS = 'cloudflareBuilds';
     const API_ROOT = 'cloudflare-builds/api';
+    // True when the GUI is not served from this host: the loopback OAuth
+    // redirect cannot complete here, so sign-in falls back to pasting the
+    // failed callback address into /oauth/finish (see index.js).
+    const REMOTE_GUI = !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname);
 
     const DICTS = {
       en: {
@@ -57,6 +61,10 @@ window.__ModuleLoader__.load({
         clientIdSaved: 'Client ID saved. The plugin is restarting with it — try signing in again.',
         signIn: 'Sign in with Cloudflare',
         signingIn: 'Waiting for the browser sign-in…',
+        remoteBody: 'A new tab opened the Cloudflare authorization page — approve it there. You will then land on a page this browser cannot open (it tries to reach 127.0.0.1 on this machine). Copy the full address of that tab (it contains code= and state=) and paste it below to finish.',
+        pastePlaceholder: 'http://127.0.0.1:14567/callback?code=…',
+        pasteFinish: 'Finish sign-in',
+        pasteMissing: 'Paste the callback link first.',
         signInFailed: 'Sign-in did not complete. Try again.',
         signOut: 'Sign out',
         signedInAs: 'Signed in to Cloudflare',
@@ -110,6 +118,10 @@ window.__ModuleLoader__.load({
         clientIdSaved: '客户端 ID 已保存，插件正在用它重启——请再次尝试登录。',
         signIn: '使用 Cloudflare 登录',
         signingIn: '等待浏览器登录…',
+        remoteBody: '已在新标签页打开 Cloudflare 授权页，请在该页完成授权。随后浏览器会跳到一个打不开的页面（它要访问本机的 127.0.0.1）。请复制该标签页地址栏的完整地址（含 code= 与 state=）粘贴到下方完成登录。',
+        pastePlaceholder: 'http://127.0.0.1:14567/callback?code=…',
+        pasteFinish: '完成登录',
+        pasteMissing: '请先粘贴回调链接。',
         signInFailed: '登录未完成，请重试。',
         signOut: '退出登录',
         signedInAs: '已登录 Cloudflare',
@@ -181,6 +193,7 @@ window.__ModuleLoader__.load({
 .cfb-label { display: block; margin-bottom: 4px; font-size: 12.5px; font-weight: 500; color: var(--dsw-alias-label-secondary); }
 .cfb-input { width: 100%; box-sizing: border-box; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); padding: 7px 10px; font-size: 13px; line-height: 20px; }
 .cfb-input:focus { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: -1px; border-color: var(--dsw-alias-brand-primary); }
+.cfb-remotePanel { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
 .cfb-formActions { display: flex; gap: 8px; margin-top: 4px; }
 .cfb-errorText { margin: 0 0 12px; color: var(--dsw-alias-state-error-primary); font-size: 13px; }
 .cfb-okText { margin: 0 0 12px; color: var(--dsw-alias-state-success-primary); font-size: 13px; }
@@ -626,7 +639,9 @@ a.cfb-sec-name:hover { text-decoration: underline; }
         }
       }, []);
 
-      const [signInState, setSignInState] = useState('idle'); // idle | waiting | error
+      const [signInState, setSignInState] = useState('idle'); // idle | waiting | remote | error
+      const [remoteUrl, setRemoteUrl] = useState('');
+      const [remoteError, setRemoteError] = useState(null);
       const pollTimer = useRef(null);
       // Handle of the sign-in popup. The OAuth callback page posts
       // 'dsh-cloudflare-builds-signed-in' to its opener once the grant is
@@ -648,48 +663,12 @@ a.cfb-sec-name:hover { text-decoration: underline; }
         + '<h1>Waiting for sign-in…</h1><p>Opening the Cloudflare authorization page. Complete the consent there; this window closes itself when you are done.</p>'
         + '</div></body></html>';
 
-      const startSignIn = useCallback(async () => {
-        setSignInState('waiting');
-        // Open the popup synchronously inside the click gesture so browser
-        // popup blockers allow it, then navigate it once the URL arrives.
-        const popup = window.open('about:blank', 'cfb-signin', 'popup=yes,width=520,height=640');
-        // Some browsers ignore the size features above; force the geometry
-        // (allowed because this window was opened by script) and center it.
-        const sizePopup = (w) => {
-          if (!w || w.closed) return;
-          try {
-            w.resizeTo(560, 720);
-            w.moveTo(Math.max(0, Math.round((window.screen.width - 560) / 2)),
-              Math.max(0, Math.round((window.screen.height - 720) / 2)));
-          } catch { /* browser refused */ }
-        };
-        sizePopup(popup);
-        activePopupRef.current = popup;
-        try {
-          popup.document.open();
-          popup.document.write(POPUP_HOLDING_HTML);
-          popup.document.close();
-        } catch { /* navigation already underway */ }
-        const result = await api('oauth/start', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ returnTo: location.origin, origin: location.origin }),
-        });
-        if (!mounted.current) return;
-        if (!result.ok || !result.value || typeof result.value.authUrl !== 'string') {
-          setSignInState('error');
-          activePopupRef.current = null;
-          if (popup && !popup.closed) { try { popup.close(); } catch { /* gone */ } }
-          return;
-        }
-        if (popup && !popup.closed) {
-          try { popup.location.replace(result.value.authUrl); } catch { /* user navigated */ }
-          sizePopup(popup);
-        } else {
-          window.open(result.value.authUrl, '_blank', 'noopener');
-        }
+      // Poll oauth/status until the grant lands host-side — whichever carrier
+      // completed it: the loopback popup, a pasted remote link, or another tab.
+      const pollForSignedIn = useCallback(() => {
         const deadline = Date.now() + 15 * 60 * 1000;
         const closePopup = () => {
+          const popup = activePopupRef.current;
           activePopupRef.current = null;
           if (popup && !popup.closed) { try { popup.close(); } catch { /* gone */ } }
         };
@@ -718,11 +697,107 @@ a.cfb-sec-name:hover { text-decoration: underline; }
         pollTimer.current = setTimeout(() => void poll(), 1000);
       }, [loadSettings, refresh]);
 
+      const startSignIn = useCallback(async () => {
+        setSignInState('waiting');
+        setRemoteError(null);
+        if (REMOTE_GUI) {
+          // Remote device: open the consent page in a new tab inside the click
+          // gesture. Its redirect back to 127.0.0.1 fails on this machine; the
+          // user pastes that address below and /oauth/finish completes it.
+          const tab = window.open('about:blank', 'cfb-signin-remote');
+          let started = null;
+          try {
+            started = await api('oauth/start', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ returnTo: location.origin }),
+            });
+          } catch { /* surface as error below */ }
+          if (!mounted.current) return;
+          if (!started || !started.ok || !started.value || typeof started.value.authUrl !== 'string') {
+            setSignInState('error');
+            if (tab && !tab.closed) { try { tab.close(); } catch { /* gone */ } }
+            return;
+          }
+          if (tab && !tab.closed) tab.location.replace(started.value.authUrl);
+          else window.open(started.value.authUrl, '_blank', 'noopener');
+          setSignInState('remote');
+          pollForSignedIn();
+          return;
+        }
+        // Local device: popup flow with the loopback listener as carrier.
+        // Open the popup synchronously inside the click gesture so browser
+        // popup blockers allow it, then navigate it once the URL arrives.
+        const popup = window.open('about:blank', 'cfb-signin', 'popup=yes,width=520,height=640');
+        // Some browsers ignore the size features above; force the geometry
+        // (allowed because this window was opened by script) and center it.
+        const sizePopup = (w) => {
+          if (!w || w.closed) return;
+          try {
+            w.resizeTo(560, 720);
+            w.moveTo(Math.max(0, Math.round((window.screen.width - 560) / 2)),
+              Math.max(0, Math.round((window.screen.height - 720) / 2)));
+          } catch { /* browser refused */ }
+        };
+        sizePopup(popup);
+        activePopupRef.current = popup;
+        try {
+          popup.document.open();
+          popup.document.write(POPUP_HOLDING_HTML);
+          popup.document.close();
+        } catch { /* navigation already underway */ }
+        const result = await api('oauth/start', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ returnTo: location.origin }),
+        });
+        if (!mounted.current) return;
+        if (!result.ok || !result.value || typeof result.value.authUrl !== 'string') {
+          setSignInState('error');
+          activePopupRef.current = null;
+          if (popup && !popup.closed) { try { popup.close(); } catch { /* gone */ } }
+          return;
+        }
+        if (popup && !popup.closed) {
+          try { popup.location.replace(result.value.authUrl); } catch { /* user navigated */ }
+          sizePopup(popup);
+        } else {
+          window.open(result.value.authUrl, '_blank', 'noopener');
+        }
+        pollForSignedIn();
+      }, [loadSettings, refresh, pollForSignedIn]);
+
       const signOut = useCallback(async () => {
         await api('oauth/signout', { method: 'POST' });
         setSettings(undefined);
         await loadSettings();
       }, [loadSettings]);
+
+      // Remote completion: post the failed callback address the user copied
+      // from the consent tab; the host exchanges it with the pending PKCE
+      // state and stores the grant.
+      const finishRemoteSignIn = useCallback(async () => {
+        const value = remoteUrl.trim();
+        if (value === '') {
+          setRemoteError(t('pasteMissing'));
+          return;
+        }
+        const result = await api('oauth/finish', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ url: value }),
+        });
+        if (!mounted.current) return;
+        if (result.ok) {
+          setRemoteUrl('');
+          setRemoteError(null);
+          setSignInState('idle');
+          void refresh();
+          void loadSettings(true);
+        } else {
+          setRemoteError(result.error && typeof result.error.message === 'string' ? result.error.message : t('signInFailed'));
+        }
+      }, [remoteUrl, loadSettings, refresh, t]);
 
       const [clientIdInput, setClientIdInput] = useState('');
       const [clientIdSaved, setClientIdSaved] = useState(false);
@@ -832,10 +907,23 @@ a.cfb-sec-name:hover { text-decoration: underline; }
         settings.clientIdConfigured
           ? h('div', null,
               h('button', {
-                type: 'button', className: 'cfb-button', disabled: signInState === 'waiting',
+                type: 'button', className: 'cfb-button', disabled: signInState === 'waiting' || signInState === 'remote',
                 onClick: () => void startSignIn(),
               }, signInState === 'waiting' ? t('signingIn') : t('signIn')),
               signInState === 'error' && h('p', { className: 'cfb-errorText', role: 'alert' }, t('signInFailed')),
+              signInState === 'remote' && h('div', { className: 'cfb-remotePanel' },
+                h('p', { className: 'cfb-cardBody' }, t('remoteBody')),
+                h('div', { className: 'cfb-copyRow' },
+                  h('input', {
+                    className: 'cfb-select', type: 'text', value: remoteUrl,
+                    placeholder: t('pastePlaceholder'), spellCheck: false, autoComplete: 'off',
+                    onChange: (event) => setRemoteUrl(event.target.value),
+                    onKeyDown: (event) => { if (event.key === 'Enter') void finishRemoteSignIn(); },
+                  }),
+                  h('button', { type: 'button', className: 'cfb-button', onClick: () => void finishRemoteSignIn() }, t('pasteFinish')),
+                ),
+                remoteError !== null && h('p', { className: 'cfb-errorText', role: 'alert' }, remoteError),
+              ),
             )
           : h('div', null,
               h('p', { className: 'cfb-errorText' }, t('clientIdMissing')),
